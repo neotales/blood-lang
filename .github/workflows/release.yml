@@ -549,20 +549,86 @@ jobs:
           name: macos-x86_64-bootstrap-ir
           path: ${{ runner.temp }}/mac-ir
 
-      # bootstrap.sh compiles every shard/native C source with clang alone
-      # (CC=clang: the manifest's clang-23 is not on this runner) and links
-      # blood0. The emitted cflags already carry
-      # --target=x86_64-apple-macosx15.0, and this runner is x86_64.
-      - name: Cold-build blood0 from IR via bootstrap.sh
+      # bootstrap.sh would compile every shard separately with clang alone
+      # (CC=clang: the manifest's clang-23 is not on this runner), but emit-ir
+      # runs the unpatched upstream Linux seed, so the emitted shards still
+      # carry cross-shard `@.fn_*` SUBTRACTOR relocations that Mach-O x86_64
+      # rejects against undefined symbols. Merge the shards into one module
+      # with llvm-link (all `@.fn_*` definitions become defined in-module),
+      # then compile/link exactly as bootstrap.sh: CFLAGS and the preserved
+      # macOS LINK_TARGET come from MANIFEST.txt, native C sources compile
+      # with their native-cflags:, and the link is
+      # `$CC ${LINK_TARGET} -o blood0 <objs> -lm`. This runner is x86_64 and
+      # the emitted cflags already carry --target=x86_64-apple-macosx15.0.
+      # blood0 is built from the patched sources, so every later native
+      # build (blood, sealed std-store, blood-dev, smoke test) uses plain
+      # Apple clang with no llvm-link.
+      - name: Cold-build blood0 from IR via llvm-link (bootstrap.sh flags)
         run: |
           set -euo pipefail
           ir_dir="$RUNNER_TEMP/mac-ir/blood"
           test -f "$ir_dir/bootstrap.sh" || { echo "::error::no bootstrap.sh (not a macOS emit) in $ir_dir"; exit 1; }
           test -f "$ir_dir/MANIFEST.txt" || { echo "::error::no MANIFEST.txt in $ir_dir"; exit 1; }
           grep -qx 'target: x86_64-apple-darwin' "$ir_dir/MANIFEST.txt" || { echo "::error::MANIFEST.txt target is not x86_64-apple-darwin"; exit 1; }
-          chmod +x "$ir_dir/bootstrap.sh"
-          (cd "$ir_dir" && CC=clang sh bootstrap.sh)
-          test -x "$ir_dir/blood0" || { echo "::error::bootstrap.sh did not produce an executable blood0"; exit 1; }
+          brew install llvm
+          llvm_link="$(brew --prefix llvm)/bin/llvm-link"
+          test -x "$llvm_link" || { echo "::error::llvm-link not found at $llvm_link"; exit 1; }
+          tmp="$RUNNER_TEMP/blood0-link"
+          rm -rf "$tmp"
+          mkdir -p "$tmp"
+          cd "$ir_dir"
+          CC=clang
+          CFLAGS="$(sed -n 's/^cflags: //p' MANIFEST.txt)"
+          LINK_TARGET=""
+          for f in $CFLAGS; do
+            case "$f" in
+              --target=*-apple-macosx[0-9]*) LINK_TARGET="$f" ;;
+              --target=*) LINK_TARGET="" ;;
+            esac
+          done
+          # Shard list from MANIFEST.txt, in manifest order, exactly as
+          # bootstrap.sh derives it, so a stale .ll never reaches the link.
+          shard_list="$tmp/shards.txt"
+          sed -n 's/^\([0-9][0-9][0-9][0-9]-[^ ]*\.ll\) [0-9].*/\1/p' MANIFEST.txt > "$shard_list"
+          shards=()
+          while IFS= read -r shard; do shards+=("$shard"); done < "$shard_list"
+          [ "${#shards[@]}" -gt 0 ] || { echo "::error::MANIFEST.txt lists no .ll shards"; exit 1; }
+          printf 'llvm-link: merging %s IR shard(s) into one module\n' "${#shards[@]}"
+          "$llvm_link" "${shards[@]}" -o "$tmp/blood0.bc"
+          # Apple clang compiles the merged module; $CFLAGS (word-split as in
+          # bootstrap.sh) carries the manifest --target and optimisation.
+          # shellcheck disable=SC2086
+          "$CC" -O2 -c $CFLAGS "$tmp/blood0.bc" -o "$tmp/blood0.o"
+          # Native C sources, if any, exactly as bootstrap.sh compiles them
+          # from the manifest's native-cflags:/native-src: lines.
+          (
+            set -f
+            ni=0
+            cur_flags=""
+            while IFS= read -r line || [ -n "$line" ]; do
+              case "$line" in
+                "native-cflags: "*) cur_flags="${line#"native-cflags: "}" ;;
+                "native-src: "*)
+                  c="$(printf '%s' "$line" | sed -n 's/^native-src: \([^ ]*\) [0-9].*/\1/p')"
+                  [ -n "$c" ] || continue
+                  ni="$((ni + 1))"
+                  out="$(printf '%s/native-%04d.o' "$tmp" "$ni")"
+                  # shellcheck disable=SC2086
+                  "$CC" -c $cur_flags "$c" -o "$out"
+                  ;;
+              esac
+            done < MANIFEST.txt
+          )
+          objs=("$tmp/blood0.o")
+          for o in "$tmp"/native-*.o; do
+            [ -e "$o" ] || continue
+            objs+=("$o")
+          done
+          # Same link line as bootstrap.sh: preserved macOS --target (when
+          # set), -o blood0, every object, -lm.
+          "$CC" ${LINK_TARGET:+"$LINK_TARGET"} -o "$ir_dir/blood0" "${objs[@]}" -lm
+          echo "bootstrap: linked blood0 from ${#objs[@]} objects (via llvm-link)"
+          test -x "$ir_dir/blood0" || { echo "::error::llvm-link cold build did not produce an executable blood0"; exit 1; }
           file "$ir_dir/blood0"
           file "$ir_dir/blood0" | grep -qi 'x86_64' || { echo "::error::blood0 is not an x86_64 Mach-O"; exit 1; }
           b0_ver="$("$ir_dir/blood0" --version | head -n 1)"

@@ -211,7 +211,9 @@ pub fn intern_anon_fn(mut t: TrapSiteTable, target: LlvmTarget) -> str {
 /// relocation and no pointer word, and a reader recovers the name in two instructions.
 pub fn intern_site(mut t: TrapSiteTable, owner: str, expr: Option<u32>, target: LlvmTarget) -> str {
     t.trap_interns = t.trap_interns + 1u64
-    if t.strip_blame { return intern_anon_site_inner(mut t, target) }
+    // Mach-O x86_64 forbids SUBTRACTOR relocations against undefined cross-shard
+    // `@.fn_*` symbols; emit the self-contained anonymous site record instead.
+    if t.strip_blame || target is LlvmTarget.X86_64MacOs { return intern_anon_site_inner(mut t, target) }
     let expr_word: i32 = site_expr_word(expr)
     let sym = site_symbol(owner, expr_word)
     if trap_has_site_key(mut t, sym) { return sym }
@@ -229,7 +231,8 @@ pub const SITE_LOC_DOMAIN: str = "b2.llvm.loc.v1"
 /// let symbol resolution share it by owner and line across shards.
 pub fn intern_located_site(mut t: TrapSiteTable, owner: str, loc_text: str, target: LlvmTarget) -> str {
     t.trap_interns = t.trap_interns + 1u64
-    if t.strip_blame { return intern_anon_site_inner(mut t, target) }
+    // Same Mach-O x86_64 SUBTRACTOR restriction as `intern_site`.
+    if t.strip_blame || target is LlvmTarget.X86_64MacOs { return intern_anon_site_inner(mut t, target) }
     trap_check_not_shrunk(mut t)
     if t.idx.loc_owner == owner {
         if t.idx.loc_syms.lookup_str(loc_text) is Option.Some(cached) { return cached }
