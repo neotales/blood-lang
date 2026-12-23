@@ -83,7 +83,8 @@ jobs:
           test -f "$RUNNER_TEMP/blood/blood" || { echo "::error::seed archive did not unpack a blood binary"; exit 1; }
           chmod +x "$RUNNER_TEMP/blood/blood"
           echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
-          ver="$(blood --version | head -n 1)"
+          # GITHUB_PATH only takes effect in later steps; call the seed by full path here.
+          ver="$("$RUNNER_TEMP/blood/blood" --version | head -n 1)"
           echo "Seed: $ver"
           case "$ver" in
             "blood $BLOOD_VERSION "* | "blood $BLOOD_VERSION") ;;
