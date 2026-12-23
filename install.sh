@@ -8,9 +8,12 @@
 # never modified. Bash 3.2 or newer (macOS /bin/bash): no bash 4 syntax.
 #
 # Blood needs std-store/sysroot.k2 beside the real blood binary, so the
-# toolchain is unpacked into a versioned toolchain directory and only
-# symlinks (or, on Windows where symlinks may fail, .cmd shims) are placed
-# in the bin directory. Never installs into ~/.blood/bin.
+# toolchain is unpacked into a versioned toolchain directory. On Windows
+# the real blood.exe (and bdev.exe when present) is hard-linked (or
+# copied) into the bin directory beside std-store (junction or copy), so
+# native child-process spawning (CreateProcessW "blood", which cannot
+# spawn a .cmd shim) works; on Unix symlinks are placed in the bin
+# directory. Never installs into ~/.blood/bin.
 #
 #   curl -fsSL https://raw.githubusercontent.com/neotales/blood-lang/dev/install.sh | bash
 #   curl -fsSL https://raw.githubusercontent.com/neotales/blood-lang/dev/install.sh | bash -s -- --version 0.0.19
@@ -79,10 +82,14 @@ Each archive is verified against SHA256SUMS.txt before it is extracted.
 Shell profiles are never modified.
 
 Blood requires std-store/sysroot.k2 beside the real blood binary, so the
-archive is unpacked into a versioned toolchain directory and symlinks
-(or .cmd shims on Windows, where symlinks may fail) are placed in the
-bin directory. On Windows the .cmd shim forwards to the toolchain copy
-of blood.exe, keeping bin/ and share/blood/std-store/ together.
+archive is unpacked into a versioned toolchain directory. On Windows
+blood.exe (and bdev.exe / blood-dev.exe when the dev binary is present)
+is hard-linked into the bin directory (cp fallback cross-volume or
+off-NTFS), and the toolchain std-store is junctioned (mklink /J) or
+copied in as <bin>/std-store. A real blood.exe is required because
+native child-process spawning (CreateProcessW "blood") cannot spawn a
+.cmd shim. Stale .cmd shims from earlier installs are removed. On
+Unix, symlinks are placed in the bin directory.
 
 Release routing (all six shipped platforms):
   Upstream anomalyco/blood:
@@ -104,7 +111,8 @@ Options:
   --version <ver>       Release version, with or without leading v
                         (0.0.19 or v0.0.19); beats latest.txt.
                         Default: latest.txt from BLOOD_LATEST_URL.
-  --install-dir <dir>   Directory that receives the blood symlink/shim.
+  --install-dir <dir>   Directory that receives blood.exe (Windows
+                        hard link) or the blood symlink (Unix).
   --check               Print target, archive, URL, install dir, and
                         toolchain dir; exit 0. No download, no install.
                         An unpinned version with no sibling latest.txt
@@ -659,25 +667,98 @@ resolve_install_dirs() {
   TOOLCHAIN_DIR="${TOOLCHAIN_BASE}/${ver_segment}"
 }
 
-# Write a Windows .cmd shim forwarding all arguments to $2.
-write_cmd_shim() {
-  local shim_path="$1"
-  local win_bin="$2"
-  local tmp="${shim_path}.new.$$"
-  if command -v cygpath >/dev/null 2>&1; then
-    win_bin=$(cygpath -w -- "${win_bin}" 2>/dev/null || printf '%s' "${win_bin}")
+# Remove one install-dir entry. A symlink is unlinked itself, never
+# followed into its target; a plain directory (an earlier copy) is
+# removed recursively.
+remove_install_path() {
+  local p="$1"
+  if [[ -L "${p}" ]]; then
+    rm -f -- "${p}"
+  elif [[ -d "${p}" ]]; then
+    rm -rf -- "${p}"
+  elif [[ -e "${p}" ]]; then
+    rm -f -- "${p}"
   fi
-  {
-    printf '@echo off\r\n'
-    printf '"%s" %%*\r\n' "${win_bin}"
-    printf 'exit /b %%ERRORLEVEL%%\r\n'
-  } > "${tmp}"
-  mv -f -- "${tmp}" "${shim_path}"
 }
 
-# Place <name> in the install dir pointing at the toolchain binary $2.
-# Unix and (when permitted) Windows shells get a symlink; on Windows,
-# when a symlink cannot be created or used, fall back to a .cmd shim.
+# Earlier installs placed .cmd shims in the install dir. A stale
+# blood.cmd must not shadow the real blood.exe, and native spawning
+# cannot run it anyway, so delete the shims we used to write.
+remove_stale_cmd_shims() {
+  local dir="$1" shim
+  for shim in blood.cmd bdev.cmd blood-dev.cmd; do
+    if [[ -L "${dir}/${shim}" || -f "${dir}/${shim}" ]]; then
+      rm -f -- "${dir}/${shim}"
+    fi
+  done
+}
+
+# Place the real executable $1 as <install_dir>/$2 on Windows. A hard
+# link shares the toolchain binary's storage (no Admin / Developer
+# Mode on the same NTFS volume); cp is the cross-volume / non-NTFS
+# fallback. Staged via a temp name in the install dir, then renamed,
+# so re-running replaces the previous link/copy idempotently.
+install_windows_binary() {
+  local src="$1" name="$2" dest tmp_dest
+  dest="${INSTALL_DIR}/${name}"
+  [[ -f "${src}" ]] || die "toolchain binary is missing: ${src}"
+  [[ "${dest}" != "${src}" ]] || return 0
+  # Already the toolchain file (a hard link from a previous run): a
+  # second run is a no-op, and mv would refuse the same-inode rename.
+  if [[ -e "${dest}" && "${src}" -ef "${dest}" ]]; then
+    return 0
+  fi
+  tmp_dest="${INSTALL_DIR}/.${name}.new.$$"
+  rm -f -- "${tmp_dest}"
+  if ! ln -f -- "${src}" "${tmp_dest}" 2>/dev/null; then
+    cp -f -- "${src}" "${tmp_dest}" || die "failed to place executable: ${dest}"
+  fi
+  chmod 0755 "${tmp_dest}" 2>/dev/null || true
+  mv -f -- "${tmp_dest}" "${dest}" || die "failed to place executable: ${dest}"
+}
+
+# Junction $2 (the toolchain std-store) at $1 via cmd mklink /J, which
+# needs no Admin / Developer Mode on NTFS. Returns 1 when cmd.exe is
+# unavailable or the junction cannot be created (caller copies).
+windows_junction() {
+  local dest="$1" src="$2" cmd_bin="" win_dest="" win_src=""
+  cmd_bin=$(command -v cmd.exe 2>/dev/null || command -v cmd 2>/dev/null || true)
+  [[ -n "${cmd_bin}" ]] || return 1
+  if command -v cygpath >/dev/null 2>&1; then
+    win_dest=$(cygpath -w -- "${dest}" 2>/dev/null) || return 1
+    win_src=$(cygpath -w -- "${src}" 2>/dev/null) || return 1
+  else
+    win_dest="${dest}"
+    win_src="${src}"
+  fi
+  MSYS_NO_PATHCONV=1 "${cmd_bin}" /c mklink /J "${win_dest}" "${win_src}" >/dev/null 2>&1
+}
+
+# Expose the toolchain std-store as <install_dir>/std-store on Windows
+# (junction, cp -a fallback), replacing any existing link/copy first.
+install_windows_std_store() {
+  local src="" dest="${INSTALL_DIR}/std-store"
+  if [[ -f "${TOOLCHAIN_DIR}/share/blood/std-store/sysroot.k2" ]]; then
+    src="${TOOLCHAIN_DIR}/share/blood/std-store"
+  elif [[ -f "${TOOLCHAIN_DIR}/std-store/sysroot.k2" ]]; then
+    src="${TOOLCHAIN_DIR}/std-store"
+  else
+    die "installed toolchain is missing std-store/sysroot.k2: ${TOOLCHAIN_DIR}"
+  fi
+  [[ "${dest}" != "${src}" ]] || return 0
+  remove_install_path "${dest}"
+  if windows_junction "${dest}" "${src}" && [[ -f "${dest}/sysroot.k2" ]]; then
+    return 0
+  fi
+  remove_install_path "${dest}"
+  mkdir -p -- "${dest}"
+  cp -a "${src}/." "${dest}/" || die "failed to place std-store: ${dest}"
+  [[ -f "${dest}/sysroot.k2" ]] || die "failed to place std-store: ${dest}"
+}
+
+# Place <name> in the install dir as a symlink to the toolchain binary
+# $2. Unix only: Windows uses install_windows_binary (a real .exe,
+# because native spawning cannot run a .cmd shim).
 install_link() {
   local name="$1"
   local toolchain_bin="$2"
@@ -696,10 +777,6 @@ install_link() {
     rm -f -- "${dest}"
   fi
   rm -f -- "${tmp_link}"
-  if [[ "${IS_WINDOWS}" -eq 1 ]]; then
-    write_cmd_shim "${INSTALL_DIR}/${name}.cmd" "${toolchain_bin}"
-    return 0
-  fi
   die "failed to create symlink ${dest} -> ${toolchain_bin}"
 }
 
@@ -763,6 +840,40 @@ run_self_test() {
     fi
     printf '%s\n' 'self-test: zip traversal rejection ok'
   fi
+
+  # Windows layout helpers, exercised on every platform (hard-link/cp
+  # fallback here, junction/cp fallback for std-store): stale .cmd
+  # shims are removed, a real blood.exe is placed idempotently, and
+  # std-store lands beside it without deleting the toolchain store.
+  local win_bin="${tmp}/win-bin" win_toolchain="${tmp}/win-toolchain"
+  local saved_install_dir="${INSTALL_DIR}" saved_toolchain_dir="${TOOLCHAIN_DIR}" stale_name
+  mkdir -p -- "${win_bin}" "${win_toolchain}/bin" "${win_toolchain}/share/blood/std-store"
+  printf 'fake-blood\n' > "${win_toolchain}/bin/blood.exe"
+  printf 'sysroot\n' > "${win_toolchain}/share/blood/std-store/sysroot.k2"
+  for stale_name in blood.cmd bdev.cmd blood-dev.cmd keep.txt; do
+    printf 'stale\n' > "${win_bin}/${stale_name}"
+  done
+  remove_stale_cmd_shims "${win_bin}"
+  for stale_name in blood.cmd bdev.cmd blood-dev.cmd; do
+    [[ ! -e "${win_bin}/${stale_name}" ]] || die "self-test: stale .cmd shim survived: ${stale_name}"
+  done
+  [[ -f "${win_bin}/keep.txt" ]] || die "self-test: stale-shim removal deleted keep.txt"
+  INSTALL_DIR="${win_bin}"
+  TOOLCHAIN_DIR="${win_toolchain}"
+  printf 'stale\n' > "${win_bin}/blood.exe"
+  install_windows_binary "${win_toolchain}/bin/blood.exe" "blood.exe"
+  [[ "$(cat "${win_bin}/blood.exe")" == "fake-blood" ]] || die "self-test: windows binary placement wrong"
+  install_windows_binary "${win_toolchain}/bin/blood.exe" "blood.exe"
+  [[ "$(cat "${win_bin}/blood.exe")" == "fake-blood" ]] || die "self-test: windows binary placement not idempotent"
+  install_windows_std_store
+  [[ -f "${win_bin}/std-store/sysroot.k2" ]] || die "self-test: windows std-store placement lost sysroot.k2"
+  install_windows_std_store
+  [[ -f "${win_bin}/std-store/sysroot.k2" ]] || die "self-test: windows std-store placement not idempotent"
+  remove_install_path "${win_bin}/std-store"
+  [[ -f "${win_toolchain}/share/blood/std-store/sysroot.k2" ]] || die "self-test: removing placed std-store deleted the toolchain store"
+  INSTALL_DIR="${saved_install_dir}"
+  TOOLCHAIN_DIR="${saved_toolchain_dir}"
+  printf '%s\n' 'self-test: windows exe hard-link and std-store placement ok'
 
   printf '%s\n' 'self-test: ok (no network)'
 }
@@ -917,19 +1028,46 @@ main() {
   fi
 
   mkdir -p -- "${INSTALL_DIR}"
-  install_link "blood" "${toolchain_bin}"
-  if [[ -n "${dev_toolchain_bin}" && -f "${dev_toolchain_bin}" ]]; then
-    install_link "blood-dev" "${dev_toolchain_bin}"
-    install_link "bdev" "${dev_toolchain_bin}"
-  fi
-
   local verify_output=""
-  if [[ -x "${INSTALL_DIR}/blood" || -L "${INSTALL_DIR}/blood" ]]; then
-    verify_output=$("${INSTALL_DIR}/blood" --version 2>&1 | head -n 1) || die "installed blood --version failed"
-  elif [[ -f "${INSTALL_DIR}/blood.cmd" ]]; then
-    verify_output=$("${INSTALL_DIR}/blood.cmd" --version 2>&1 | head -n 1) || die "installed blood.cmd --version failed"
+  if [[ "${IS_WINDOWS}" -eq 1 ]]; then
+    # Native spawning (CreateProcessW "blood") cannot run a .cmd shim,
+    # so the install dir gets the real blood.exe: hard-linked (cp
+    # fallback cross-volume / off-NTFS) beside std-store (junction or
+    # copy). Stale shims and extensionless entries from earlier
+    # installs are removed first.
+    remove_stale_cmd_shims "${INSTALL_DIR}"
+    local stale_name
+    for stale_name in blood bdev blood-dev; do
+      if [[ -L "${INSTALL_DIR}/${stale_name}" || -f "${INSTALL_DIR}/${stale_name}" ]]; then
+        rm -f -- "${INSTALL_DIR}/${stale_name}"
+      fi
+    done
+    install_windows_binary "${toolchain_bin}" "blood.exe"
+    if [[ -n "${dev_toolchain_bin}" && -f "${dev_toolchain_bin}" ]]; then
+      install_windows_binary "${dev_toolchain_bin}" "bdev.exe"
+      install_windows_binary "${dev_toolchain_bin}" "blood-dev.exe"
+    else
+      for stale_name in bdev.exe blood-dev.exe; do
+        if [[ -L "${INSTALL_DIR}/${stale_name}" || -f "${INSTALL_DIR}/${stale_name}" ]]; then
+          rm -f -- "${INSTALL_DIR}/${stale_name}"
+        fi
+      done
+    fi
+    install_windows_std_store
+    [[ -f "${INSTALL_DIR}/blood.exe" ]] || die "installed blood.exe is missing in ${INSTALL_DIR}"
+    [[ -f "${INSTALL_DIR}/std-store/sysroot.k2" ]] || die "installed std-store/sysroot.k2 is missing in ${INSTALL_DIR}"
+    verify_output=$("${INSTALL_DIR}/blood.exe" --version 2>&1 | head -n 1) || die "installed blood.exe --version failed"
   else
-    die "installed blood entry point is missing in ${INSTALL_DIR}"
+    install_link "blood" "${toolchain_bin}"
+    if [[ -n "${dev_toolchain_bin}" && -f "${dev_toolchain_bin}" ]]; then
+      install_link "blood-dev" "${dev_toolchain_bin}"
+      install_link "bdev" "${dev_toolchain_bin}"
+    fi
+    if [[ -x "${INSTALL_DIR}/blood" || -L "${INSTALL_DIR}/blood" ]]; then
+      verify_output=$("${INSTALL_DIR}/blood" --version 2>&1 | head -n 1) || die "installed blood --version failed"
+    else
+      die "installed blood entry point is missing in ${INSTALL_DIR}"
+    fi
   fi
   log "blood --version: ${verify_output}"
   printf 'blood %s installed to %s (toolchain: %s)\n' "${VERSION_NUM}" "${INSTALL_DIR}" "${TOOLCHAIN_DIR}"

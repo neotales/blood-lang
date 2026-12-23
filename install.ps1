@@ -11,8 +11,11 @@
   .tar.gz the same way and do not call Unblock-File or edit shell
   profiles. Blood needs std-store\sysroot.k2 beside the real blood
   binary, so the toolchain is unpacked into a versioned toolchain
-  directory and only shims (Windows) or symlinks (Unix) are placed in
-  the bin directory. Never installs into ~/.blood\bin.
+  directory. On Windows the real blood.exe (and bdev.exe when present)
+  is hard-linked into the bin directory beside a std-store junction,
+  so native child-process spawning (CreateProcessW "blood", which
+  cannot spawn a .cmd shim) works; on Unix symlinks are placed in the
+  bin directory. Never installs into ~/.blood\bin.
 #>
 [CmdletBinding()]
 param(
@@ -60,12 +63,17 @@ SHA256SUMS.txt before extraction. On Windows, Unblock-File runs only after
 that match. Shell profiles are never modified.
 
 Blood requires std-store\sysroot.k2 beside the real blood binary, so the
-archive is unpacked into a versioned toolchain directory. On Windows a
-blood.cmd shim (and bdev.cmd / blood-dev.cmd when the dev binary is
-present) forwards to <toolchain>\<ver>\bin\blood.exe, keeping the binary
-and share\blood\std-store together; the .cmd shim works identically in
-PowerShell (& blood) and cmd.exe. On Unix, symlinks are placed in the
-bin directory.
+archive is unpacked into a versioned toolchain directory. On Windows
+blood.exe (and bdev.exe / blood-dev.exe when the dev binary is present)
+is hard-linked into the bin directory (Copy-Item fallback off-volume or
+off-NTFS; no Admin or Developer Mode needed for a hard link) and the
+toolchain std-store is junctioned in as <bin>\std-store (Copy-Item
+fallback on non-NTFS). A real blood.exe is required because native
+child-process spawning (CreateProcessW "blood", Rust
+Command::new("blood"), neotales.exec) cannot spawn a .cmd shim, however
+well & blood works in PowerShell. Stale blood.cmd / bdev.cmd /
+blood-dev.cmd shims from earlier installs are removed. On Unix,
+symlinks are placed in the bin directory.
 
 Release routing (all six shipped platforms):
   Upstream anomalyco/blood: linux-x86_64, linux-arm64, macos-arm64
@@ -86,7 +94,8 @@ Toolchain directory precedence:
 Options:
   -Version <ver>       Release version, with or without leading v;
                        beats latest.txt. Default: latest.txt.
-  -InstallDir <dir>    Directory that receives the blood shim/symlink.
+  -InstallDir <dir>    Directory that receives blood.exe (Windows
+                       hard link) or the blood symlink (Unix).
   -Check               Print target, archive, URL, install dir, and
                        toolchain dir; exit 0. No download, no install.
                        An unpinned version with no sibling latest.txt
@@ -828,14 +837,119 @@ function Copy-TreeContents {
   }
 }
 
-function Write-CmdShim {
+function Get-ToolchainStdStoreDir {
   param(
-    [Parameter(Mandatory = $true)][string]$ShimPath,
+    [Parameter(Mandatory = $true)][string]$Root
+  )
+  # Nested layout first: share\blood\std-store beside bin\blood.exe.
+  $nestedStore = Join-Path (Join-Path (Join-Path $Root 'share') 'blood') 'std-store'
+  if (Test-Path -LiteralPath (Join-Path $nestedStore 'sysroot.k2') -PathType Leaf) {
+    return $nestedStore
+  }
+  # Flat layout: std-store beside blood[.exe].
+  $flatStore = Join-Path $Root 'std-store'
+  if (Test-Path -LiteralPath (Join-Path $flatStore 'sysroot.k2') -PathType Leaf) {
+    return $flatStore
+  }
+  return $null
+}
+
+function Remove-StaleCmdShims {
+  param(
+    [Parameter(Mandatory = $true)][string]$Dir
+  )
+  # Earlier installs placed .cmd shims here. A stale blood.cmd next to
+  # the real blood.exe would shadow it for some resolvers, and native
+  # spawning cannot run it anyway, so delete the shims we used to write.
+  foreach ($shimName in @('blood.cmd', 'bdev.cmd', 'blood-dev.cmd')) {
+    $shimPath = Join-Path $Dir $shimName
+    if (Test-Path -LiteralPath $shimPath) {
+      Remove-Item -LiteralPath $shimPath -Force
+    }
+  }
+}
+
+function Remove-InstallPath {
+  param(
+    [Parameter(Mandatory = $true)][string]$Path
+  )
+  # Remove one install-dir entry: delete a reparse point (junction)
+  # itself without recursing into its target; recurse only into a
+  # plain directory we (or an earlier copy fallback) really own.
+  if (-not (Test-Path -LiteralPath $Path)) { return }
+  $item = Get-Item -LiteralPath $Path -Force
+  $isReparse = (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)
+  if ($isReparse -and $item.PSIsContainer) {
+    [IO.Directory]::Delete($Path, $false)
+  } elseif ($isReparse) {
+    Remove-Item -LiteralPath $Path -Force
+  } elseif ($item.PSIsContainer) {
+    Remove-Item -LiteralPath $Path -Recurse -Force
+  } else {
+    Remove-Item -LiteralPath $Path -Force
+  }
+}
+
+function Set-WindowsExeLink {
+  param(
+    [Parameter(Mandatory = $true)][string]$LinkPath,
     [Parameter(Mandatory = $true)][string]$TargetExe
   )
-  $lines = @('@echo off', "`"$TargetExe`" %*", 'exit /b %ERRORLEVEL%')
-  $content = ($lines -join "`r`n") + "`r`n"
-  [IO.File]::WriteAllText($ShimPath, $content, [Text.Encoding]::ASCII)
+  # Place a real <name>.exe in the install dir. A hard link shares the
+  # toolchain binary's storage (0 extra disk, no Admin / Developer Mode
+  # on the same NTFS volume); Copy-Item is the cross-volume / non-NTFS
+  # fallback. Idempotent: re-running replaces the previous link/copy.
+  $targetFull = [IO.Path]::GetFullPath($TargetExe)
+  $linkFull = [IO.Path]::GetFullPath($LinkPath)
+  if ([string]::Equals($targetFull, $linkFull, [StringComparison]::OrdinalIgnoreCase)) {
+    return
+  }
+  if (-not (Test-Path -LiteralPath $targetFull -PathType Leaf)) {
+    throw "toolchain binary is missing: $targetFull"
+  }
+  Remove-InstallPath -Path $linkFull
+  try {
+    New-Item -ItemType HardLink -Path $linkFull -Target $targetFull -ErrorAction Stop | Out-Null
+  } catch {
+    Copy-Item -LiteralPath $targetFull -Destination $linkFull -Force
+  }
+  if (-not (Test-Path -LiteralPath $linkFull -PathType Leaf)) {
+    throw "failed to place executable: $linkFull"
+  }
+}
+
+function Set-WindowsStdStoreLink {
+  param(
+    [Parameter(Mandatory = $true)][string]$LinkPath,
+    [Parameter(Mandatory = $true)][string]$TargetDir
+  )
+  # blood.exe looks for std-store\sysroot.k2 beside itself, so expose
+  # the toolchain std-store as <install_dir>\std-store. A junction
+  # needs no Admin / Developer Mode on NTFS and shares storage; a
+  # recursive copy is the non-NTFS fallback.
+  $targetFull = [IO.Path]::GetFullPath($TargetDir)
+  $linkFull = [IO.Path]::GetFullPath($LinkPath)
+  if ([string]::Equals($targetFull, $linkFull, [StringComparison]::OrdinalIgnoreCase)) {
+    return
+  }
+  if (-not (Test-Path -LiteralPath (Join-Path $targetFull 'sysroot.k2') -PathType Leaf)) {
+    throw "toolchain std-store is missing sysroot.k2: $targetFull"
+  }
+  Remove-InstallPath -Path $linkFull
+  $linked = $false
+  try {
+    New-Item -ItemType Junction -Path $linkFull -Target $targetFull -ErrorAction Stop | Out-Null
+    $linked = Test-Path -LiteralPath (Join-Path $linkFull 'sysroot.k2') -PathType Leaf
+  } catch {
+    $linked = $false
+  }
+  if (-not $linked) {
+    Remove-InstallPath -Path $linkFull
+    Copy-Item -LiteralPath $targetFull -Destination $linkFull -Recurse -Force
+  }
+  if (-not (Test-Path -LiteralPath (Join-Path $linkFull 'sysroot.k2') -PathType Leaf)) {
+    throw "failed to place std-store: $linkFull"
+  }
 }
 
 function Set-UnixSymlink {
@@ -913,6 +1027,73 @@ function Invoke-SelfTest {
       if (Test-EntryUnsafe -Entry $safe) { throw "self-test: rejected safe entry: $safe" }
     }
     Write-Output 'self-test: archive traversal rejection ok'
+
+    $nestedRoot = Join-Path $tempRoot 'toolchain-nested'
+    $nestedStore = Join-Path (Join-Path (Join-Path $nestedRoot 'share') 'blood') 'std-store'
+    New-Item -ItemType Directory -Force -Path $nestedStore | Out-Null
+    [IO.File]::WriteAllText((Join-Path $nestedStore 'sysroot.k2'), "self-test`n")
+    if ((Get-ToolchainStdStoreDir -Root $nestedRoot) -ne $nestedStore) {
+      throw 'self-test: nested std-store lookup failed'
+    }
+    $flatRoot = Join-Path $tempRoot 'toolchain-flat'
+    $flatStore = Join-Path $flatRoot 'std-store'
+    New-Item -ItemType Directory -Force -Path $flatStore | Out-Null
+    [IO.File]::WriteAllText((Join-Path $flatStore 'sysroot.k2'), "self-test`n")
+    if ((Get-ToolchainStdStoreDir -Root $flatRoot) -ne $flatStore) {
+      throw 'self-test: flat std-store lookup failed'
+    }
+    if ($null -ne (Get-ToolchainStdStoreDir -Root $tempRoot)) {
+      throw 'self-test: std-store lookup accepted a tree without a store'
+    }
+    Write-Output 'self-test: std-store layout lookup ok'
+
+    $shimDir = Join-Path $tempRoot 'bin'
+    New-Item -ItemType Directory -Force -Path $shimDir | Out-Null
+    foreach ($shimName in @('blood.cmd', 'bdev.cmd', 'blood-dev.cmd', 'keep.txt', 'blood.exe')) {
+      [IO.File]::WriteAllText((Join-Path $shimDir $shimName), "self-test`n")
+    }
+    Remove-StaleCmdShims -Dir $shimDir
+    foreach ($shimName in @('blood.cmd', 'bdev.cmd', 'blood-dev.cmd')) {
+      if (Test-Path -LiteralPath (Join-Path $shimDir $shimName)) {
+        throw "self-test: stale .cmd shim survived: $shimName"
+      }
+    }
+    foreach ($keepName in @('keep.txt', 'blood.exe')) {
+      if (-not (Test-Path -LiteralPath (Join-Path $shimDir $keepName))) {
+        throw "self-test: stale-shim removal deleted unrelated file: $keepName"
+      }
+    }
+    Write-Output 'self-test: stale .cmd shim removal ok'
+
+    if (Test-OnWindows) {
+      $winBin = Join-Path $tempRoot 'win-bin'
+      New-Item -ItemType Directory -Force -Path $winBin | Out-Null
+      $fakeExe = Join-Path $nestedRoot 'bin\blood.exe'
+      New-Item -ItemType Directory -Force -Path (Split-Path -Parent $fakeExe) | Out-Null
+      [IO.File]::WriteAllText($fakeExe, "fake-blood`n")
+      [IO.File]::WriteAllText((Join-Path $winBin 'blood.exe'), "stale`n")
+      Set-WindowsExeLink -LinkPath (Join-Path $winBin 'blood.exe') -TargetExe $fakeExe
+      if (([IO.File]::ReadAllText((Join-Path $winBin 'blood.exe')).Trim()) -ne 'fake-blood') {
+        throw 'self-test: windows exe link did not replace the stale file'
+      }
+      Set-WindowsExeLink -LinkPath (Join-Path $winBin 'blood.exe') -TargetExe $fakeExe
+      if (-not (Test-Path -LiteralPath (Join-Path $winBin 'blood.exe') -PathType Leaf)) {
+        throw 'self-test: windows exe link was not idempotent'
+      }
+      Set-WindowsStdStoreLink -LinkPath (Join-Path $winBin 'std-store') -TargetDir $nestedStore
+      if (-not (Test-Path -LiteralPath (Join-Path (Join-Path $winBin 'std-store') 'sysroot.k2') -PathType Leaf)) {
+        throw 'self-test: windows std-store link lost sysroot.k2'
+      }
+      Set-WindowsStdStoreLink -LinkPath (Join-Path $winBin 'std-store') -TargetDir $nestedStore
+      if (-not (Test-Path -LiteralPath (Join-Path (Join-Path $winBin 'std-store') 'sysroot.k2') -PathType Leaf)) {
+        throw 'self-test: windows std-store link was not idempotent'
+      }
+      Remove-InstallPath -Path (Join-Path $winBin 'std-store')
+      if (-not (Test-Path -LiteralPath (Join-Path $nestedStore 'sysroot.k2') -PathType Leaf)) {
+        throw 'self-test: removing the std-store link deleted the toolchain store'
+      }
+      Write-Output 'self-test: windows exe hard-link and std-store junction ok'
+    }
 
     $extractRoot = Join-Path $tempRoot 'extract'
     New-Item -ItemType Directory -Path $extractRoot | Out-Null
@@ -1049,20 +1230,32 @@ try {
 
   New-Item -ItemType Directory -Force -Path $installDir | Out-Null
   if ($onWindows) {
-    # A symlink to bin\blood.exe would lose the sibling
-    # share\blood\std-store. .cmd shims keep <toolchain>\<ver>\bin +
-    # share together, need no Developer Mode symlink privilege, and
-    # work identically in PowerShell (& blood) and cmd.exe.
-    Write-CmdShim -ShimPath (Join-Path $installDir 'blood.cmd') -TargetExe $toolchainBin
+    # Native child-process spawning (CreateProcessW "blood", even with
+    # no extension) cannot spawn a .cmd shim, so the install dir gets
+    # the real blood.exe: hard-linked (0 extra disk, no Admin /
+    # Developer Mode on the same NTFS volume; Copy-Item fallback
+    # cross-volume / off-NTFS) beside a std-store junction to the
+    # toolchain store (Copy-Item fallback off-NTFS).
+    Remove-StaleCmdShims -Dir $installDir
+    Set-WindowsExeLink -LinkPath (Join-Path $installDir 'blood.exe') -TargetExe $toolchainBin
     if ($null -ne $devBin -and (Test-Path -LiteralPath $devBin -PathType Leaf)) {
-      Write-CmdShim -ShimPath (Join-Path $installDir 'bdev.cmd') -TargetExe $devBin
-      Write-CmdShim -ShimPath (Join-Path $installDir 'blood-dev.cmd') -TargetExe $devBin
+      Set-WindowsExeLink -LinkPath (Join-Path $installDir 'bdev.exe') -TargetExe $devBin
+      Set-WindowsExeLink -LinkPath (Join-Path $installDir 'blood-dev.exe') -TargetExe $devBin
     }
-    if ($onWindows) {
-      try { Unblock-File -LiteralPath $toolchainBin } catch { Write-Warning "Unblock-File skipped for installed binary: $($_.Exception.Message)" }
+    $toolchainStore = Get-ToolchainStdStoreDir -Root $toolchainDir
+    if ([string]::IsNullOrEmpty($toolchainStore)) {
+      throw "installed toolchain is missing std-store\sysroot.k2: $toolchainDir"
     }
-    $verifyOutput = (& (Join-Path $installDir 'blood.cmd') --version | Out-String).Trim()
-    if ($LASTEXITCODE -ne 0) { throw 'installed blood.cmd --version failed' }
+    Set-WindowsStdStoreLink -LinkPath (Join-Path $installDir 'std-store') -TargetDir $toolchainStore
+    try { Unblock-File -LiteralPath $toolchainBin } catch { Write-Warning "Unblock-File skipped for installed binary: $($_.Exception.Message)" }
+    if (-not (Test-Path -LiteralPath (Join-Path $installDir 'blood.exe') -PathType Leaf)) {
+      throw 'installed blood.exe is missing from the install dir'
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path (Join-Path $installDir 'std-store') 'sysroot.k2') -PathType Leaf)) {
+      throw 'installed std-store\sysroot.k2 is missing from the install dir'
+    }
+    $verifyOutput = (& (Join-Path $installDir 'blood.exe') --version | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0) { throw 'installed blood.exe --version failed' }
   } else {
     Set-UnixSymlink -LinkPath (Join-Path $installDir 'blood') -Target $toolchainBin
     if ($null -ne $devBin -and (Test-Path -LiteralPath $devBin -PathType Leaf)) {
