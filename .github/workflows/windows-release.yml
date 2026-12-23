@@ -1,0 +1,488 @@
+name: Windows Release
+
+# Windows-only release pipeline for neotales/blood-lang.
+#
+# Dispatch-only by design: pushes, pull requests, and schedules never fire
+# this workflow, so a release is always an explicit operator action.
+# Emits Win64 LLVM IR on Linux with the pinned upstream seed, cold-builds
+# blood0.exe on Windows from that IR, rebuilds blood.exe / bdev.exe and the
+# sealed std-store natively, packages the archive, smoke-tests the packaged
+# install, and (unless publish_release is false) upserts the GitHub Release.
+#
+# No dependency caching anywhere: release builds must be reproducible from
+# pinned inputs only (seed tarball + SHA256SUMS, LLVM 21.1.8 tarball).
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Git tag for the release, e.g. v0.0.19"
+        required: true
+        type: string
+        default: "v0.0.19"
+      publish_release:
+        description: "Create or update the GitHub Release for release_tag"
+        required: true
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  LLVM_VERSION: "21.1.8"
+  LLVM_WIN64_ARCHIVE: "clang+llvm-21.1.8-x86_64-pc-windows-msvc.tar.xz"
+
+jobs:
+  emit-win64-ir:
+    name: Emit Win64 LLVM IR (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      blood_version: ${{ steps.version.outputs.blood_version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Validate release tag and read BLOOD_VERSION from compiler/ir/version.blood
+        id: version
+        env:
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          tag="$INPUT_RELEASE_TAG"
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::Invalid release_tag '$tag' (expected vX.Y.Z with optional -.suffix)"
+            exit 1
+          fi
+          want=$(awk '$1 == "pub" && $2 == "const" && $3 ~ /^BLOOD_VERSION_(MAJOR|MINOR|PATCH):$/ { v = $6; sub(/u16$/, "", v); a[$3] = v; n++ } END { if (n != 3) exit 1; print a["BLOOD_VERSION_MAJOR:"] "." a["BLOOD_VERSION_MINOR:"] "." a["BLOOD_VERSION_PATCH:"] }' compiler/ir/version.blood)
+          if [[ -z "$want" ]]; then
+            echo "::error::Could not parse BLOOD_VERSION from compiler/ir/version.blood"
+            exit 1
+          fi
+          echo "Validated release_tag $tag; BLOOD_VERSION $want"
+          echo "blood_version=$want" >> "$GITHUB_OUTPUT"
+          echo "BLOOD_VERSION=$want" >> "$GITHUB_ENV"
+
+      # Full checkout is fine here: tools/stage-bootstrap-ws.sh copies only
+      # the members listed in tools/bootstrap-members.txt into the staged
+      # workspace, so the emit below never loads apps/ or pkg/ui etc.
+      - name: Download pinned Linux seed blood and verify SHA-256
+        run: |
+          set -euo pipefail
+          archive="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"
+          dl="$RUNNER_TEMP/blood-dl"
+          mkdir -p "$dl" "$RUNNER_TEMP/blood"
+          curl -fsSL --retry 3 --retry-delay 5 -o "$dl/$archive" "$base/$archive"
+          curl -fsSL --retry 3 --retry-delay 5 -o "$dl/SHA256SUMS.txt" "$base/SHA256SUMS.txt"
+          # SHA256SUMS.txt covers every release asset; check only this archive's entry, strictly.
+          (cd "$dl" && awk -v f="$archive" '$2 == f' SHA256SUMS.txt | sha256sum --check --strict -)
+          tar -xzf "$dl/$archive" -C "$RUNNER_TEMP/blood"
+          test -f "$RUNNER_TEMP/blood/blood" || { echo "::error::seed archive did not unpack a blood binary"; exit 1; }
+          chmod +x "$RUNNER_TEMP/blood/blood"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+          ver="$(blood --version | head -n 1)"
+          echo "Seed: $ver"
+          case "$ver" in
+            "blood $BLOOD_VERSION "* | "blood $BLOOD_VERSION") ;;
+            *) echo "::error::seed reports '$ver', expected blood $BLOOD_VERSION"; exit 1 ;;
+          esac
+
+      - name: Stage bootstrap workspace and emit x86_64-pc-windows-msvc LLVM IR
+        run: |
+          set -euo pipefail
+          unset BLOOD_DB B2_DB BLOOD_STD_STORE B2_STD_STORE BLOOD_QUERY_V2 B2_QUERY_V2 || true
+          rm -rf "$RUNNER_TEMP/bootstrap-ws" "$RUNNER_TEMP/k2-emit-store" "$RUNNER_TEMP/win-ir"
+          sh tools/stage-bootstrap-ws.sh "$RUNNER_TEMP/bootstrap-ws"
+          mkdir -p "$RUNNER_TEMP/win-ir/blood"
+          (cd "$RUNNER_TEMP/bootstrap-ws" && BLOOD_STD_STORE=0 BLOOD_OBJ_CACHE=0 blood --db "$RUNNER_TEMP/k2-emit-store" build --emit-ir --target x86_64-pc-windows-msvc blood.drive.main -o "$RUNNER_TEMP/win-ir/blood")
+          dir="$RUNNER_TEMP/win-ir/blood"
+          test -f "$dir/MANIFEST.txt" || { echo "::error::no MANIFEST.txt in emitted IR"; exit 1; }
+          test -f "$dir/bootstrap.ps1" || { echo "::error::no bootstrap.ps1 (not a Windows emit)"; exit 1; }
+          grep -qx 'target: x86_64-pc-windows-msvc' "$dir/MANIFEST.txt" || { echo "::error::MANIFEST.txt target is not x86_64-pc-windows-msvc"; exit 1; }
+          shards=$(grep -cE '^[0-9]{4}-[^ ]+\.ll [0-9]' "$dir/MANIFEST.txt" || true)
+          [ "$shards" -gt 0 ] || { echo "::error::MANIFEST.txt lists no .ll shards"; exit 1; }
+          printf 'blood: %s IR shard(s)\n' "$shards"
+
+      - name: Upload Win64 bootstrap IR
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: win64-bootstrap-ir
+          path: ${{ runner.temp }}/win-ir
+          retention-days: 1
+
+  build-windows:
+    name: Build and package Windows release (windows-2025)
+    needs: emit-win64-ir
+    runs-on: windows-2025
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      BLOOD_VERSION: ${{ needs.emit-win64-ir.outputs.blood_version }}
+      BLOOD_WIN_DIRECT_LLD: "1"
+    steps:
+      - name: Configure Git LF endings before checkout
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+          git config --global core.symlinks false
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Add Windows Defender exclusions for workspace, temp, and CI tools
+        run: |
+          foreach ($p in @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, "C:\blood-ci-tools")) {
+            New-Item -ItemType Directory -Force -Path $p | Out-Null
+            try { Add-MpPreference -ExclusionPath $p -ErrorAction Stop } catch { Write-Warning "Defender exclusion skipped for ${p}: $_" }
+          }
+
+      - name: Locate MSVC & Windows SDK (vswhere + Enter-VsDevShell amd64)
+        run: |
+          $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path -LiteralPath $vswhere)) { throw "vswhere.exe not found at $vswhere" }
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if ([string]::IsNullOrWhiteSpace($vsPath)) { throw "No Visual Studio installation with VC.Tools.x86.x64 found." }
+          Import-Module (Join-Path $vsPath "Common7\Tools\Microsoft.VisualStudio.DevShell.dll")
+          $beforePath = $env:PATH -split ';'
+          Enter-VsDevShell -VsInstallPath $vsPath -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+          $beforeSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+          foreach ($p in $beforePath) { if ($p) { [void]$beforeSet.Add($p) } }
+          foreach ($p in ($env:PATH -split ';')) {
+            if ($p -and -not $beforeSet.Contains($p)) {
+              $p | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            }
+          }
+          foreach ($v in @("INCLUDE", "LIB", "LIBPATH", "WindowsSdkDir", "WindowsSDKVersion", "VCToolsInstallDir")) {
+            $val = [System.Environment]::GetEnvironmentVariable($v)
+            if (-not [string]::IsNullOrWhiteSpace($val)) {
+              "$v=$val" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            }
+          }
+          Write-Host "Entered VsDevShell amd64: $vsPath (SDK $($env:WindowsSDKVersion))"
+
+      - name: Provision LLVM ${{ env.LLVM_VERSION }} and export paths
+        run: |
+          $llvmRoot = "C:\blood-ci-tools\llvm-$($env:LLVM_VERSION)"
+          $llvmBin = Join-Path $llvmRoot "bin"
+          if (-not (Test-Path -LiteralPath (Join-Path $llvmBin "clang.exe"))) {
+            New-Item -ItemType Directory -Force -Path $llvmRoot | Out-Null
+            $archive = Join-Path $env:RUNNER_TEMP $env:LLVM_WIN64_ARCHIVE
+            $url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-$($env:LLVM_VERSION)/$($env:LLVM_WIN64_ARCHIVE)"
+            Write-Host "Downloading $url ..."
+            curl.exe -fsSL --retry 3 --retry-delay 5 -o $archive $url
+            if ($LASTEXITCODE -ne 0) { throw "Failed to download LLVM $($env:LLVM_VERSION) ($LASTEXITCODE)" }
+            tar.exe -xf $archive --strip-components=1 -C $llvmRoot
+            if ($LASTEXITCODE -ne 0) { throw "Failed to extract $archive ($LASTEXITCODE)" }
+            Remove-Item -LiteralPath $archive -Force
+          }
+          foreach ($req in @("clang.exe", "lld-link.exe", "llvm-objdump.exe", "LLVM-C.dll")) {
+            $full = Join-Path $llvmBin $req
+            if (-not (Test-Path -LiteralPath $full)) { throw "Missing required LLVM component: $full" }
+          }
+          $llvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "BLOOD_LLVM_DLL=$(Join-Path $llvmBin 'LLVM-C.dll')" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "BLOOD_LIBLLVM=$(Join-Path $llvmBin 'LLVM-C.dll')" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          & (Join-Path $llvmBin "clang.exe") --version
+          if ($LASTEXITCODE -ne 0) { throw "clang.exe --version failed ($LASTEXITCODE)" }
+          & (Join-Path $llvmBin "lld-link.exe") --version
+          if ($LASTEXITCODE -ne 0) { throw "lld-link.exe --version failed ($LASTEXITCODE)" }
+
+      - name: Download Win64 bootstrap IR
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: win64-bootstrap-ir
+          path: ${{ runner.temp }}/win-ir
+
+      # The generated bootstrap.ps1 compiles every shard/native C source in a
+      # bounded pool (BLOOD_JOBS, else one per CPU), stops on first failure,
+      # and links blood0.exe in manifest order via a response file.
+      - name: Build blood0.exe from IR via bootstrap.ps1
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $irDir = Join-Path $env:RUNNER_TEMP "win-ir\blood"
+          if (-not (Test-Path -LiteralPath (Join-Path $irDir "bootstrap.ps1"))) { throw "Missing bootstrap.ps1 in $irDir" }
+          if (-not (Test-Path -LiteralPath (Join-Path $irDir "MANIFEST.txt"))) { throw "Missing MANIFEST.txt in $irDir" }
+          powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $irDir "bootstrap.ps1")
+          if ($LASTEXITCODE -ne 0) { throw "bootstrap.ps1 failed ($LASTEXITCODE)" }
+          $blood0 = Join-Path $irDir "blood0.exe"
+          if (-not (Test-Path -LiteralPath $blood0 -PathType Leaf)) { throw "bootstrap.ps1 did not produce $blood0" }
+          $b0Ver = (& $blood0 --version | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0) { throw "blood0.exe --version failed ($LASTEXITCODE)" }
+          Write-Host "blood0: $b0Ver"
+          if ($b0Ver -notmatch ("^blood " + [regex]::Escape($env:BLOOD_VERSION) + "(\s|$)")) {
+            throw "blood0.exe reports '$b0Ver', expected blood $($env:BLOOD_VERSION)"
+          }
+          "BLOOD0_EXE=$blood0" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      # Staged workspaces mirror tools/stage-bootstrap-ws.sh (members from
+      # tools/bootstrap-members.txt) so each build ingests only the compiler
+      # closure, exactly as the upstream cold-bootstrap job does on Windows.
+      - name: Build blood.exe, sealed std-store, and bdev.exe natively from blood0
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (Test-Path -LiteralPath ".blood") { Remove-Item -LiteralPath ".blood" -Recurse -Force }
+          foreach ($v in @("BLOOD_DB", "BLOOD_QUERY_V2", "FORCE_COLOR", "CLICOLOR_FORCE")) {
+            Remove-Item -LiteralPath "Env:$v" -ErrorAction SilentlyContinue
+          }
+          $env:BLOOD_STD_STORE = "0"
+          $env:BLOOD_OBJ_CACHE = "0"
+          $env:NO_COLOR = "1"
+
+          function Assert-Pe32Plus {
+            param([string]$ExePath)
+            $b = [System.IO.File]::ReadAllBytes($ExePath)
+            $peOff = [System.BitConverter]::ToInt32($b, 0x3C)
+            $machine = [System.BitConverter]::ToUInt16($b, $peOff + 4)
+            $magic = [System.BitConverter]::ToUInt16($b, $peOff + 24)
+            if ($b[0] -ne 0x4D -or $b[1] -ne 0x5A -or $machine -ne 0x8664 -or $magic -ne 0x020B) {
+              throw "Invalid PE32+ x64 image: $ExePath (machine=0x$($machine.ToString('X4')), magic=0x$($magic.ToString('X4')))"
+            }
+            Write-Host "PE32+ x64 verified: $ExePath ($($b.Length) bytes)"
+          }
+
+          $repoRoot = [System.IO.Path]::GetFullPath((Get-Location).Path)
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+
+          function New-StagedWorkspace {
+            param(
+              [string]$DstDir,
+              [string[]]$Members,
+              [string]$WorkspaceDecl,
+              [switch]$IncludeRootPackage
+            )
+            if (Test-Path -LiteralPath $DstDir) { Remove-Item -LiteralPath $DstDir -Recurse -Force }
+            New-Item -ItemType Directory -Force -Path $DstDir | Out-Null
+            if ($IncludeRootPackage) {
+              $rootPkg = Join-Path $repoRoot "package.blood"
+              if (-not (Test-Path -LiteralPath $rootPkg -PathType Leaf)) { throw "Missing root package.blood: $rootPkg" }
+              if ((Get-Item -LiteralPath $rootPkg -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+                throw "Refusing symlinked root package.blood: $rootPkg"
+              }
+              Copy-Item -LiteralPath $rootPkg -Destination (Join-Path $DstDir "package.blood")
+            }
+            $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+            foreach ($m in $Members) {
+              if (-not $seen.Add($m)) { throw "Duplicate workspace member: '$m'" }
+              $cur = $repoRoot
+              foreach ($seg in ($m -split '/')) {
+                $cur = Join-Path $cur $seg
+                if (-not (Test-Path -LiteralPath $cur -PathType Container)) { throw "Missing workspace directory: $cur" }
+                if ((Get-Item -LiteralPath $cur -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+                  throw "Refusing symlinked workspace directory: $cur"
+                }
+              }
+              $srcPkg = Join-Path $cur "package.blood"
+              if (-not (Test-Path -LiteralPath $srcPkg -PathType Leaf)) { throw "Missing member package.blood: $srcPkg" }
+              if ((Get-Item -LiteralPath $srcPkg -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+                throw "Refusing symlinked member package.blood: $srcPkg"
+              }
+              $dst = Join-Path $DstDir ($m.Replace('/', '\'))
+              New-Item -ItemType Directory -Force -Path (Split-Path -Path $dst -Parent) | Out-Null
+              Copy-Item -LiteralPath $cur -Destination $dst -Recurse
+              if (-not (Test-Path -LiteralPath (Join-Path $dst "package.blood") -PathType Leaf)) {
+                throw "Staged workspace member missing package.blood: $dst"
+              }
+            }
+            [System.IO.File]::WriteAllText((Join-Path $DstDir "workspace.blood"), ($WorkspaceDecl + "`n"), $utf8NoBom)
+          }
+
+          $membersFile = Join-Path $repoRoot "tools\bootstrap-members.txt"
+          if (-not (Test-Path -LiteralPath $membersFile -PathType Leaf)) { throw "Missing $membersFile" }
+          if ((Get-Item -LiteralPath $membersFile -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+            throw "Refusing symlinked $membersFile"
+          }
+          $bootMembers = @()
+          foreach ($rawLine in [System.IO.File]::ReadAllLines($membersFile)) {
+            $trimmed = $rawLine.Trim()
+            if ($trimmed -eq "" -or $trimmed.StartsWith("#")) { continue }
+            if ($trimmed -cnotmatch '^[A-Za-z0-9._/-]+$' -or $trimmed.StartsWith('-') -or $trimmed.StartsWith('/') -or $trimmed.EndsWith('/') -or $trimmed.Contains('//') -or (@($trimmed -split '/' | Where-Object { $_ -eq '.' -or $_ -eq '..' }).Count -gt 0)) {
+              throw "Invalid member path in tools/bootstrap-members.txt: '$trimmed'"
+            }
+            $bootMembers += $trimmed
+          }
+          if ($bootMembers.Count -eq 0) { throw "No members listed in tools/bootstrap-members.txt" }
+
+          $nativeDir = Join-Path $env:RUNNER_TEMP "native"
+          New-Item -ItemType Directory -Force -Path $nativeDir | Out-Null
+          $bloodExe = Join-Path $nativeDir "blood.exe"
+          $bdevExe = Join-Path $nativeDir "bdev.exe"
+          $stdStore = Join-Path $nativeDir "std-store"
+
+          $bootWs = Join-Path $env:RUNNER_TEMP "bootstrap-ws"
+          New-StagedWorkspace -DstDir $bootWs -Members $bootMembers -WorkspaceDecl 'Workspace { members: ["std", "compiler", "pkg/*"] }' -IncludeRootPackage
+          Write-Host "Staged bootstrap workspace ($($bootMembers.Count) members): $bootWs"
+
+          $blood0 = $env:BLOOD0_EXE
+          if ([string]::IsNullOrWhiteSpace($blood0) -or -not (Test-Path -LiteralPath $blood0 -PathType Leaf)) {
+            throw "blood0.exe from previous step not found: '$blood0'"
+          }
+          $store1 = Join-Path $env:RUNNER_TEMP "store-blood"
+          if (Test-Path -LiteralPath $store1) { Remove-Item -LiteralPath $store1 -Recurse -Force }
+          Push-Location -LiteralPath $bootWs
+          try {
+            & $blood0 --db $store1 build blood.drive.main --target x86_64-pc-windows-msvc -o $bloodExe
+            $rc = $LASTEXITCODE
+          } finally { Pop-Location }
+          if ($rc -ne 0) { throw "blood0 build blood.drive.main failed ($rc)" }
+          Assert-Pe32Plus -ExePath $bloodExe
+          $ver = (& $bloodExe --version | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0) { throw "native blood.exe --version failed ($LASTEXITCODE)" }
+          Write-Host "native blood: $ver"
+          if ($ver -notmatch ("^blood " + [regex]::Escape($env:BLOOD_VERSION) + "(\s|$)")) {
+            throw "native blood.exe reports '$ver', expected blood $($env:BLOOD_VERSION)"
+          }
+
+          if (Test-Path -LiteralPath $stdStore) { Remove-Item -LiteralPath $stdStore -Recurse -Force }
+          Push-Location -LiteralPath $bootWs
+          try {
+            & $bloodExe build --std-store $stdStore
+            $rc = $LASTEXITCODE
+          } finally { Pop-Location }
+          if ($rc -ne 0) { throw "blood build --std-store failed ($rc)" }
+          if (-not (Test-Path -LiteralPath (Join-Path $stdStore "sysroot.k2") -PathType Leaf)) {
+            throw "sealed std-store holds no K2 manifest (sysroot.k2)"
+          }
+          $leakedPdbs = @(Get-ChildItem -LiteralPath $stdStore -Recurse -Filter "*.pdb" -File -Force -ErrorAction SilentlyContinue)
+          if ($leakedPdbs.Count -gt 0) {
+            throw "sealed std-store leaked .pdb file(s): $(($leakedPdbs | ForEach-Object { $_.FullName }) -join ', ')"
+          }
+
+          $bdevWs = Join-Path $env:RUNNER_TEMP "bdev-ws"
+          $bdevDb = Join-Path $env:RUNNER_TEMP "store-bdev"
+          if (Test-Path -LiteralPath $bdevDb) { Remove-Item -LiteralPath $bdevDb -Recurse -Force }
+          New-StagedWorkspace -DstDir $bdevWs -Members @("std", "pkg/binfmt", "pkg/tar", "apps/bdev") -WorkspaceDecl 'Workspace { members: ["std", "pkg/binfmt", "pkg/tar", "apps/bdev"] }'
+          Push-Location -LiteralPath $bdevWs
+          try {
+            & $bloodExe --db $bdevDb build bdev.main -o $bdevExe
+            $rc = $LASTEXITCODE
+          } finally { Pop-Location }
+          if ($rc -ne 0) { throw "blood build bdev.main failed ($rc)" }
+          Assert-Pe32Plus -ExePath $bdevExe
+          & $bdevExe --version
+          if ($LASTEXITCODE -ne 0) { throw "bdev.exe --version failed ($LASTEXITCODE)" }
+
+          "NATIVE_BLOOD_EXE=$bloodExe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "NATIVE_BDEV_EXE=$bdevExe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "STD_STORE_DIR=$stdStore" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Package Windows release archive
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $distDir = Join-Path $env:RUNNER_TEMP "dist"
+          pwsh -NoProfile -File tools/install/package-windows.ps1 `
+            -Version $env:BLOOD_VERSION `
+            -BloodExe $env:NATIVE_BLOOD_EXE `
+            -BdevExe $env:NATIVE_BDEV_EXE `
+            -StdStoreDir $env:STD_STORE_DIR `
+            -OutDir $distDir
+          if ($LASTEXITCODE -ne 0) { throw "package-windows.ps1 failed ($LASTEXITCODE)" }
+          $zipPath = Join-Path $distDir "blood-$($env:BLOOD_VERSION)-windows-x86_64.zip"
+          if (-not (Test-Path -LiteralPath $zipPath -PathType Leaf)) { throw "packaged archive not found: $zipPath" }
+          Get-ChildItem -LiteralPath $distDir | Select-Object Name, Length
+
+      - name: Smoke-test packaged install (version, new, test, build, run)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $distDir = Join-Path $env:RUNNER_TEMP "dist"
+          $zipPath = Join-Path $distDir "blood-$($env:BLOOD_VERSION)-windows-x86_64.zip"
+          $sumsPath = Join-Path $distDir "SHA256SUMS.txt"
+          $smoke = Join-Path $env:RUNNER_TEMP "smoke"
+          if (Test-Path -LiteralPath $smoke) { Remove-Item -LiteralPath $smoke -Recurse -Force }
+          $installRoot = Join-Path $smoke "installed"
+          New-Item -ItemType Directory -Force -Path $smoke | Out-Null
+          pwsh -NoProfile -File tools/install/install.ps1 `
+            -ArchivePath $zipPath `
+            -ChecksumsPath $sumsPath `
+            -InstallRoot $installRoot `
+            -NoPathUpdate
+          if ($LASTEXITCODE -ne 0) { throw "install.ps1 failed ($LASTEXITCODE)" }
+          foreach ($v in @("BLOOD_STD_STORE", "B2_STD_STORE", "BLOOD_DB", "B2_DB")) {
+            Remove-Item -LiteralPath "Env:$v" -ErrorAction SilentlyContinue
+          }
+          $blood = Join-Path $installRoot "bin\blood.exe"
+          if (-not (Test-Path -LiteralPath $blood -PathType Leaf)) { throw "installed blood.exe not found: $blood" }
+          $ver = (& $blood --version | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0) { throw "installed blood.exe --version failed ($LASTEXITCODE)" }
+          Write-Host "installed: $ver"
+          if ($ver -notmatch ("^blood " + [regex]::Escape($env:BLOOD_VERSION) + "(\s|$)")) {
+            throw "installed blood reports '$ver', expected blood $($env:BLOOD_VERSION)"
+          }
+          $projParent = Join-Path $smoke "proj"
+          New-Item -ItemType Directory -Force -Path $projParent | Out-Null
+          Push-Location -LiteralPath $projParent
+          try {
+            & $blood new hello
+            if ($LASTEXITCODE -ne 0) { throw "blood new hello failed ($LASTEXITCODE)" }
+            $helloDir = Join-Path $projParent "hello"
+            Push-Location -LiteralPath $helloDir
+            try {
+              & $blood load .
+              if ($LASTEXITCODE -ne 0) { throw "blood load . failed ($LASTEXITCODE)" }
+              & $blood test
+              if ($LASTEXITCODE -ne 0) { throw "blood test failed ($LASTEXITCODE)" }
+              & $blood build hello.main -o hello.exe
+              if ($LASTEXITCODE -ne 0) { throw "blood build hello.main failed ($LASTEXITCODE)" }
+              $runOut = (& (Join-Path $helloDir "hello.exe") | Out-String).Trim()
+              if ($LASTEXITCODE -ne 0) { throw "hello.exe exited $LASTEXITCODE" }
+              Write-Host "hello.exe: $runOut"
+              if (-not $runOut.Contains("hello from hello")) { throw "Unexpected hello.exe output: '$runOut'" }
+            } finally { Pop-Location }
+          } finally { Pop-Location }
+          Write-Host "Packaged-install smoke passed."
+
+      - name: Upload Windows release dist
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: blood-windows-x86_64-dist
+          path: ${{ runner.temp }}/dist
+          retention-days: 7
+
+  publish-release:
+    name: Publish GitHub Release (ubuntu-24.04)
+    needs: [emit-win64-ir, build-windows]
+    if: inputs.publish_release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      BLOOD_VERSION: ${{ needs.emit-win64-ir.outputs.blood_version }}
+    steps:
+      - name: Download Windows release dist
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: blood-windows-x86_64-dist
+          path: ${{ runner.temp }}/dist
+
+      - name: Verify checksums and create or update the release
+        env:
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          tag="$INPUT_RELEASE_TAG"
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::Invalid release_tag '$tag' (expected vX.Y.Z with optional -.suffix)"
+            exit 1
+          fi
+          dist="$RUNNER_TEMP/dist"
+          archive="blood-${BLOOD_VERSION}-windows-x86_64.zip"
+          test -f "$dist/$archive" || { echo "::error::missing $archive in downloaded dist"; exit 1; }
+          test -f "$dist/SHA256SUMS.txt" || { echo "::error::missing SHA256SUMS.txt in downloaded dist"; exit 1; }
+          (cd "$dist" && sha256sum --check --strict SHA256SUMS.txt)
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release $tag exists; uploading assets with --clobber (idempotent re-publish)."
+            gh release upload "$tag" "$dist/$archive" "$dist/SHA256SUMS.txt" --clobber
+          else
+            echo "Creating release $tag at $GITHUB_SHA."
+            gh release create "$tag" "$dist/$archive" "$dist/SHA256SUMS.txt" \
+              --title "$tag" --target "$GITHUB_SHA" --generate-notes
+          fi
