@@ -5,8 +5,9 @@
 namespace std;
 
 /// `struct stat` as `std.sys.FsSys.lstat` fills it, kept as words because the field layout
-/// differs by OS (144 bytes on arm64 macOS, x86_64 Linux, and wasm32-wasi); `std.sys.stat_*` read
-/// it at the build target's offsets.
+/// differs by OS (144 bytes on arm64 macOS, x86_64 Linux, and wasm32-wasi; the legacy 120-byte
+/// `_DARWIN_NO_64_BIT_INODE` layout on x86_64 macOS, where bare `stat`/`fstat`/`lstat`/`fstatat`
+/// write that smaller struct); `std.sys.stat_*` read it at the build target's offsets.
 @derive(Copy)
 @repr(C)
 pub struct std.sys.CStat {
@@ -14,15 +15,19 @@ pub struct std.sys.CStat {
 }
 
 /// The `struct stat` field offsets of the build target's kernel, one place: every reader of
-/// a `struct stat` indexes it. `st_dev` starts at byte 0 (`dev_mask` width); `st_rdev` sits at
-/// 8-byte-aligned word `rdev_at` (`rdev_mask` width); `st_mode`, `st_nlink` and Darwin `st_flags`
-/// use a word and shift; `st_size`, `st_blocks`, `st_ino`, `st_atim`, `st_mtim`, `st_ctim` and
-/// Darwin's `st_birthtim` are whole words (nanoseconds in the following word), and `birth_at` is
-/// `None` where the kernel states no birth time.
+/// a `struct stat` indexes it. `st_dev` starts at byte 0 (`dev_mask` width); `st_rdev` sits in
+/// word `rdev_at` at `rdev_shift` (`rdev_mask` width: whole word on Linux/WASM, the high
+/// 32 bits on legacy x86_64 Darwin); `st_mode`, `st_nlink` and Darwin `st_flags` use a word and
+/// shift; `st_size`, `st_blocks`, `st_atim`, `st_mtim`, `st_ctim` and Darwin's `st_birthtim` are
+/// whole words (nanoseconds in the following word); `st_ino` sits in word `ino_at` at
+/// `ino_shift` under `ino_mask` (whole word everywhere except legacy x86_64 Darwin, where it is
+/// the high 32 bits of word 0); and `birth_at` is `None` where the kernel states no birth time
+/// (Linux, Windows, WASM, and legacy x86_64 Darwin).
 @derive(Copy)
 pub struct std.sys.StatLayout {
     dev_mask: u64,
     rdev_at: u64,
+    rdev_shift: u64,
     rdev_mask: u64,
     mode_at: u64,
     mode_shift: i64,
@@ -35,6 +40,8 @@ pub struct std.sys.StatLayout {
     mtime_at: u64,
     ctime_at: u64,
     ino_at: u64,
+    ino_shift: u64,
+    ino_mask: u64,
     uid_at: u64,
     uid_shift: u64,
     gid_at: u64,
@@ -56,16 +63,32 @@ pub fn std.sys.stat_layout() -> std.sys.StatLayout {
     if std.os.target() is .Wasm {
         return std.sys.wasi_stat_layout()
     }
-    // Windows packs `CStat` at Darwin's offsets (`win_pack_cstat`), using words 16 and 17 for the
-    // volume serial and high file-ID half, but states no birth time: only macOS fills
-    // `st_birthtimespec` (byte 80, word 10). A `.None` here keeps [[std.sys.stat_birth]] from
-    // reading zeroed words as a real `(0, 0)`.
-    let birth_at: Option<u64> = if std.os.macos() {
-        Option.Some(10u64)
-    } else {
-        Option.None
-    };
-    std.sys.StatLayout { dev_mask: 0xffffffffu64, rdev_at: 3, rdev_mask: 0xffffffffu64, mode_at: 0, mode_shift: 32, nlink_at: 0, nlink_shift: 48, nlink_mask: 65535u64, size_at: 12, blocks_at: 13, atime_at: 4, mtime_at: 6, ctime_at: 8, ino_at: 1, uid_at: 2, uid_shift: 0, gid_at: 2, gid_shift: 32, flags_at: 14, flags_shift: 32, birth_at: birth_at }
+    if std.os.macos() {
+        return std.sys.darwin_stat_layout(std.os.host_cpu())
+    }
+    // Windows packs `CStat` at Darwin arm64's offsets (`win_pack_cstat`), using words 16 and 17
+    // for the volume serial and high file-ID half, but states no birth time. A `.None` here keeps
+    // [[std.sys.stat_birth]] from reading zeroed words as a real `(0, 0)`.
+    std.sys.StatLayout { dev_mask: 0xffffffffu64, rdev_at: 3, rdev_shift: 0, rdev_mask: 0xffffffffu64, mode_at: 0, mode_shift: 32, nlink_at: 0, nlink_shift: 48, nlink_mask: 65535u64, size_at: 12, blocks_at: 13, atime_at: 4, mtime_at: 6, ctime_at: 8, ino_at: 1, ino_shift: 0, ino_mask: 0xffffffffffffffffu64, uid_at: 2, uid_shift: 0, gid_at: 2, gid_shift: 32, flags_at: 14, flags_shift: 32, birth_at: Option.None }
+}
+
+/// Darwin's `struct stat` in words, per CPU. Bare `stat`/`fstat`/`lstat`/`fstatat` (the symbols
+/// `std/os/fd.blood` and `std/sys/fs/os.blood` bind) write different structs per arch:
+/// `aarch64-apple-darwin` writes the 144-byte 64-bit-inode layout (`st_dev` i32 @ 0, `st_mode`
+/// u16 @ 4, `st_nlink` u16 @ 6, `st_ino` u64 @ 8, `st_uid` u32 @ 16, `st_gid` u32 @ 20, `st_rdev`
+/// i32 @ 24, `st_atimespec` @ 32, `st_mtimespec` @ 48, `st_ctimespec` @ 64, `st_size` i64 @ 96,
+/// `st_blocks` i64 @ 104, `st_flags` u32 @ 116, `st_birthtimespec` @ 80), while
+/// `x86_64-apple-darwin` writes the legacy 120-byte `_DARWIN_NO_64_BIT_INODE` layout (`st_dev`
+/// i32 @ 0, `st_ino` u32 @ 4, `st_mode` u16 @ 8, `st_nlink` u16 @ 10, `st_uid` u32 @ 12, `st_gid`
+/// u32 @ 16, `st_rdev` i32 @ 20, `st_atimespec` @ 24, `st_mtimespec` @ 40, `st_ctimespec` @ 56,
+/// `st_size` i64 @ 72, `st_blocks` i64 @ 80, `st_flags` u32 @ 92, no birth time) -- the offsets
+/// `te_decode_stat_id` (`std/rt/term_exit/state.blood`) already decodes for bare `fstat` on
+/// Intel Darwin. Reading the arm64 offsets on Intel put `st_mode` at `st_ino`'s bytes.
+pub fn std.sys.darwin_stat_layout(arch: std.os.CpuArch) -> std.sys.StatLayout {
+    match arch {
+        std.os.CpuArch.X86_64 => std.sys.StatLayout { dev_mask: 0xffffffffu64, rdev_at: 2, rdev_shift: 32, rdev_mask: 0xffffffffu64, mode_at: 1, mode_shift: 0, nlink_at: 1, nlink_shift: 16, nlink_mask: 65535u64, size_at: 9, blocks_at: 10, atime_at: 3, mtime_at: 5, ctime_at: 7, ino_at: 0, ino_shift: 32, ino_mask: 0xffffffffu64, uid_at: 1, uid_shift: 32, gid_at: 2, gid_shift: 0, flags_at: 11, flags_shift: 32, birth_at: Option.None },
+        std.os.CpuArch.Aarch64 => std.sys.StatLayout { dev_mask: 0xffffffffu64, rdev_at: 3, rdev_shift: 0, rdev_mask: 0xffffffffu64, mode_at: 0, mode_shift: 32, nlink_at: 0, nlink_shift: 48, nlink_mask: 65535u64, size_at: 12, blocks_at: 13, atime_at: 4, mtime_at: 6, ctime_at: 8, ino_at: 1, ino_shift: 0, ino_mask: 0xffffffffffffffffu64, uid_at: 2, uid_shift: 0, gid_at: 2, gid_shift: 32, flags_at: 14, flags_shift: 32, birth_at: Option.Some(10u64) },
+    }
 }
 
 /// `wasi-libc`'s `struct stat` in words (`wasm32-wasip1`, 144 bytes, 8-byte aligned): matches
@@ -76,7 +99,7 @@ pub fn std.sys.stat_layout() -> std.sys.StatLayout {
 /// `long` followed by 4 bytes of padding, so timestamp readers sign-extend only the low 32 bits of
 /// `words[at + 1]` on `.Wasm`.
 pub fn std.sys.wasi_stat_layout() -> std.sys.StatLayout {
-    std.sys.StatLayout { dev_mask: 0xffffffffffffffffu64, rdev_at: 5, rdev_mask: 0xffffffffffffffffu64, mode_at: 3, mode_shift: 0, nlink_at: 2, nlink_shift: 0, nlink_mask: 0xffffffffffffffffu64, size_at: 6, blocks_at: 8, atime_at: 9, mtime_at: 11, ctime_at: 13, ino_at: 1, uid_at: 3, uid_shift: 32, gid_at: 4, gid_shift: 0, flags_at: 0, flags_shift: 0, birth_at: Option.None }
+    std.sys.StatLayout { dev_mask: 0xffffffffffffffffu64, rdev_at: 5, rdev_shift: 0, rdev_mask: 0xffffffffffffffffu64, mode_at: 3, mode_shift: 0, nlink_at: 2, nlink_shift: 0, nlink_mask: 0xffffffffffffffffu64, size_at: 6, blocks_at: 8, atime_at: 9, mtime_at: 11, ctime_at: 13, ino_at: 1, ino_shift: 0, ino_mask: 0xffffffffffffffffu64, uid_at: 3, uid_shift: 32, gid_at: 4, gid_shift: 0, flags_at: 0, flags_shift: 0, birth_at: Option.None }
 }
 
 /// Linux's `struct stat` in words, per CPU: both share `st_dev` (0), `st_ino` (8), `st_size`
@@ -85,8 +108,8 @@ pub fn std.sys.wasi_stat_layout() -> std.sys.StatLayout {
 /// at 16, 4B `st_nlink` at 20 and 8B `st_rdev` at 32.
 pub fn std.sys.linux_stat_layout(arch: std.os.CpuArch) -> std.sys.StatLayout {
     match arch {
-        std.os.CpuArch.X86_64 => std.sys.StatLayout { dev_mask: 0xffffffffffffffffu64, rdev_at: 5, rdev_mask: 0xffffffffffffffffu64, mode_at: 3, mode_shift: 0, nlink_at: 2, nlink_shift: 0, nlink_mask: 0xffffffffffffffffu64, size_at: 6, blocks_at: 8, atime_at: 9, mtime_at: 11, ctime_at: 13, ino_at: 1, uid_at: 3, uid_shift: 32, gid_at: 4, gid_shift: 0, flags_at: 0, flags_shift: 0, birth_at: Option.None },
-        std.os.CpuArch.Aarch64 => std.sys.StatLayout { dev_mask: 0xffffffffffffffffu64, rdev_at: 4, rdev_mask: 0xffffffffffffffffu64, mode_at: 2, mode_shift: 0, nlink_at: 2, nlink_shift: 32, nlink_mask: 0xffffffffu64, size_at: 6, blocks_at: 8, atime_at: 9, mtime_at: 11, ctime_at: 13, ino_at: 1, uid_at: 3, uid_shift: 0, gid_at: 3, gid_shift: 32, flags_at: 0, flags_shift: 0, birth_at: Option.None },
+        std.os.CpuArch.X86_64 => std.sys.StatLayout { dev_mask: 0xffffffffffffffffu64, rdev_at: 5, rdev_shift: 0, rdev_mask: 0xffffffffffffffffu64, mode_at: 3, mode_shift: 0, nlink_at: 2, nlink_shift: 0, nlink_mask: 0xffffffffffffffffu64, size_at: 6, blocks_at: 8, atime_at: 9, mtime_at: 11, ctime_at: 13, ino_at: 1, ino_shift: 0, ino_mask: 0xffffffffffffffffu64, uid_at: 3, uid_shift: 32, gid_at: 4, gid_shift: 0, flags_at: 0, flags_shift: 0, birth_at: Option.None },
+        std.os.CpuArch.Aarch64 => std.sys.StatLayout { dev_mask: 0xffffffffffffffffu64, rdev_at: 4, rdev_shift: 0, rdev_mask: 0xffffffffffffffffu64, mode_at: 2, mode_shift: 0, nlink_at: 2, nlink_shift: 32, nlink_mask: 0xffffffffu64, size_at: 6, blocks_at: 8, atime_at: 9, mtime_at: 11, ctime_at: 13, ino_at: 1, ino_shift: 0, ino_mask: 0xffffffffffffffffu64, uid_at: 3, uid_shift: 0, gid_at: 3, gid_shift: 32, flags_at: 0, flags_shift: 0, birth_at: Option.None },
     }
 }
 
@@ -151,22 +174,28 @@ pub fn std.sys.zero_stat() -> std.sys.CStat {
     std.sys.CStat { words: [0; 18] }
 }
 
-/// The `st_mode` of `st`: a `u16` at byte 4 on Darwin/Windows, a `u32` at byte 24 on x86_64 Linux
-/// and WASM, and byte 16 on aarch64 Linux.
+/// The `st_mode` of `st`: a `u16` at byte 4 on Darwin arm64/Windows, byte 8 on x86_64 Darwin,
+/// a `u32` at byte 24 on x86_64 Linux and WASM, and byte 16 on aarch64 Linux.
 pub fn std.sys.stat_mode(st: std.sys.CStat) -> u16 {
-    mode_of(st, std.sys.stat_layout())
+    std.sys.stat_mode_of(st, std.sys.stat_layout())
 }
 
 /// The `st_mode` of `st` at `n`'s offsets: the one decode of the mode word, for a caller that
-/// already holds the layout.
-priv fn mode_of(st: std.sys.CStat, n: std.sys.StatLayout) -> u16 {
+/// already holds the layout (or tests a layout other than the host's).
+pub fn std.sys.stat_mode_of(st: std.sys.CStat, n: std.sys.StatLayout) -> u16 {
     let w: i64 = st.words[n.mode_at] >> n.mode_shift;
     (w & 65535).to_u64().to_u16()
 }
 
-/// The `st_size` of `st`: byte 96 on Darwin/Windows, byte 48 on Linux and WASM.
+/// The `st_size` of `st` at `n`'s offsets.
+pub fn std.sys.stat_size_of(st: std.sys.CStat, n: std.sys.StatLayout) -> i64 {
+    st.words[n.size_at]
+}
+
+/// The `st_size` of `st`: byte 96 on Darwin arm64/Windows, byte 72 on x86_64 Darwin, byte 48
+/// on Linux and WASM.
 pub fn std.sys.stat_size(st: std.sys.CStat) -> i64 {
-    st.words[std.sys.stat_layout().size_at]
+    std.sys.stat_size_of(st, std.sys.stat_layout())
 }
 
 /// A `CStat` with only `st_mode` and `st_size` set, at the build target's offsets: what a fake
@@ -200,12 +229,14 @@ fn stat_timespec_at(st: std.sys.CStat, at: u64) -> std.os.Timespec {
     }
 }
 
-/// The `st_atim` of `st`: byte 32 on Darwin/Windows, byte 72 on Linux and WASM.
+/// The `st_atim` of `st`: byte 32 on Darwin arm64/Windows, byte 24 on x86_64 Darwin, byte 72
+/// on Linux and WASM.
 pub fn std.sys.stat_atime(st: std.sys.CStat) -> std.os.Timespec {
     stat_timespec_at(st, std.sys.stat_layout().atime_at)
 }
 
-/// The `st_mtim` of `st`: byte 48 on Darwin/Windows, byte 88 on Linux and WASM.
+/// The `st_mtim` of `st`: byte 48 on Darwin arm64/Windows, byte 40 on x86_64 Darwin, byte 88
+/// on Linux and WASM.
 pub fn std.sys.stat_mtime(st: std.sys.CStat) -> std.os.Timespec {
     stat_timespec_at(st, std.sys.stat_layout().mtime_at)
 }
@@ -217,17 +248,26 @@ pub fn std.sys.stat_ino(st: std.sys.CStat) -> u64 {
     if id.high == 0 { id.low } else { 0 }
 }
 
-/// The `st_uid` of `st`: byte 16 on Darwin/Windows, byte 28 (x86_64, WASM) or 24 (aarch64).
-pub fn std.sys.stat_uid(st: std.sys.CStat) -> u32 {
-    let n = std.sys.stat_layout()
+/// The `st_uid` of `st` at `n`'s offsets.
+pub fn std.sys.stat_uid_of(st: std.sys.CStat, n: std.sys.StatLayout) -> u32 {
     ((st.words[n.uid_at].to_u64() >> n.uid_shift) & 0xffffffffu64).to_u32()
 }
 
-/// The `st_gid` of `st`: byte 20 on Darwin/Windows (the high word beside `st_uid`), byte 32
-/// (x86_64, WASM) or 28 (aarch64).
-pub fn std.sys.stat_gid(st: std.sys.CStat) -> u32 {
-    let n = std.sys.stat_layout()
+/// The `st_uid` of `st`: byte 16 on Darwin arm64/Windows, byte 12 on x86_64 Darwin, byte 28
+/// (x86_64, WASM) or 24 (aarch64 Linux).
+pub fn std.sys.stat_uid(st: std.sys.CStat) -> u32 {
+    std.sys.stat_uid_of(st, std.sys.stat_layout())
+}
+
+/// The `st_gid` of `st` at `n`'s offsets.
+pub fn std.sys.stat_gid_of(st: std.sys.CStat, n: std.sys.StatLayout) -> u32 {
     ((st.words[n.gid_at].to_u64() >> n.gid_shift) & 0xffffffffu64).to_u32()
+}
+
+/// The `st_gid` of `st`: byte 20 on Darwin arm64/Windows (the high word beside `st_uid`), byte
+/// 16 on x86_64 Darwin, byte 32 (x86_64, WASM) or 28 (aarch64 Linux).
+pub fn std.sys.stat_gid(st: std.sys.CStat) -> u32 {
+    std.sys.stat_gid_of(st, std.sys.stat_layout())
 }
 
 /// Decodes `wasi-libc`'s `struct stat.st_ctim`: `tv_sec` (`i64`) at byte 104 (word 13) and
@@ -237,8 +277,8 @@ pub fn std.sys.stat_ctime_wasi(st: std.sys.CStat) -> std.os.Timespec {
     std.sys.stat_timespec_wasi(st, std.sys.wasi_stat_layout().ctime_at)
 }
 
-/// The `st_ctim` of `st`: byte 64 on Darwin/Windows, byte 104 on both Linux CPUs, and
-/// `wasi-libc`'s bytes 104/112 (`i64` sec, low `i32` nsec) on WASM.
+/// The `st_ctim` of `st`: byte 64 on Darwin arm64/Windows, byte 56 on x86_64 Darwin, byte 104
+/// on both Linux CPUs, and `wasi-libc`'s bytes 104/112 (`i64` sec, low `i32` nsec) on WASM.
 pub fn std.sys.stat_ctime(st: std.sys.CStat) -> std.os.Timespec {
     stat_timespec_at(st, std.sys.stat_layout().ctime_at)
 }
@@ -255,17 +295,28 @@ pub fn std.sys.stat_birth_of(st: std.sys.CStat, n: std.sys.StatLayout) -> Option
     }
 }
 
-/// The `st_birthtim` of `st` (Darwin's `st_birthtimespec`, byte 80): when the entry itself was
-/// created, which a later write or a rename leaves alone. `None` where the kernel states no birth
-/// time (Linux, Windows, WASM).
+/// The `st_birthtim` of `st` (Darwin arm64's `st_birthtimespec`, byte 80): when the entry itself
+/// was created, which a later write or a rename leaves alone. `None` where the kernel states no
+/// birth time (Linux, Windows, WASM, x86_64 Darwin).
 pub fn std.sys.stat_birth(st: std.sys.CStat) -> Option<std.os.Timespec> {
     std.sys.stat_birth_of(st, std.sys.stat_layout())
+}
+
+/// The POSIX `st_ino` of `st` at `n`'s offsets: word `ino_at` shifted by `ino_shift` under
+/// `ino_mask` (the high 32 bits of word 0 on x86_64 Darwin, the whole word elsewhere).
+pub fn std.sys.stat_ino_of(st: std.sys.CStat, n: std.sys.StatLayout) -> u64 {
+    (st.words[n.ino_at].to_u64() >> n.ino_shift) & n.ino_mask
+}
+
+/// The POSIX `st_dev` of `st` at `n`'s offsets (word 0 under `dev_mask`).
+pub fn std.sys.stat_dev_of(st: std.sys.CStat, n: std.sys.StatLayout) -> u64 {
+    st.words[0].to_u64() & n.dev_mask
 }
 
 fn stat_number(st: std.sys.CStat) -> std.sys.FileId {
     if std.os.windows() { return std.sys.win_stat_number(st) }
     let n = std.sys.stat_layout()
-    std.sys.FileId { dev: st.words[0].to_u64() & n.dev_mask, low: st.words[n.ino_at].to_u64() }
+    std.sys.FileId { dev: std.sys.stat_dev_of(st, n), low: std.sys.stat_ino_of(st, n) }
 }
 
 /// POSIX st_dev or the full 64-bit Windows volume serial.
@@ -273,31 +324,51 @@ pub fn std.sys.stat_dev(st: std.sys.CStat) -> u64 {
     stat_number(st).dev
 }
 
-/// POSIX `st_rdev`: `u32` at byte 24 on Darwin, `u64` at byte 40 (x86_64 Linux, WASM) or byte 32
-/// (aarch64 Linux), and `0` on Windows.
-pub fn std.sys.stat_rdev(st: std.sys.CStat) -> u64 {
-    if std.os.windows() { return 0u64 }
-    let n: std.sys.StatLayout = std.sys.stat_layout();
-    st.words[n.rdev_at].to_u64() & n.rdev_mask
+/// POSIX `st_rdev` of `st` at `n`'s offsets: word `rdev_at` shifted by `rdev_shift` under
+/// `rdev_mask`.
+pub fn std.sys.stat_rdev_of(st: std.sys.CStat, n: std.sys.StatLayout) -> u64 {
+    (st.words[n.rdev_at].to_u64() >> n.rdev_shift) & n.rdev_mask
 }
 
-/// The `st_nlink` of `st`: `u16` at byte 6 on Darwin/Windows, `u64` at 16 (x86_64 Linux, WASM)
-/// or `u32` at 20 (aarch64 Linux).
-pub fn std.sys.stat_nlink(st: std.sys.CStat) -> u64 {
-    let n: std.sys.StatLayout = std.sys.stat_layout();
+/// POSIX `st_rdev`: `u32` at byte 24 on Darwin arm64, byte 20 on x86_64 Darwin, `u64` at byte
+/// 40 (x86_64 Linux, WASM) or byte 32 (aarch64 Linux), and `0` on Windows.
+pub fn std.sys.stat_rdev(st: std.sys.CStat) -> u64 {
+    if std.os.windows() { return 0u64 }
+    std.sys.stat_rdev_of(st, std.sys.stat_layout())
+}
+
+/// The `st_nlink` of `st` at `n`'s offsets.
+pub fn std.sys.stat_nlink_of(st: std.sys.CStat, n: std.sys.StatLayout) -> u64 {
     (st.words[n.nlink_at].to_u64() >> n.nlink_shift) & n.nlink_mask
 }
 
-/// The `st_blocks` (512-byte blocks) of `st`: byte 104 on Darwin/Windows, byte 64 on Linux and WASM.
-pub fn std.sys.stat_blocks(st: std.sys.CStat) -> i64 {
-    st.words[std.sys.stat_layout().blocks_at]
+/// The `st_nlink` of `st`: `u16` at byte 6 on Darwin arm64/Windows, byte 10 on x86_64 Darwin,
+/// `u64` at 16 (x86_64 Linux, WASM) or `u32` at 20 (aarch64 Linux).
+pub fn std.sys.stat_nlink(st: std.sys.CStat) -> u64 {
+    std.sys.stat_nlink_of(st, std.sys.stat_layout())
 }
 
-/// The `st_flags` of `st`: `u32` at byte 116 on Darwin, `0` on Linux and WASM.
+/// The `st_blocks` (512-byte blocks) of `st` at `n`'s offsets.
+pub fn std.sys.stat_blocks_of(st: std.sys.CStat, n: std.sys.StatLayout) -> i64 {
+    st.words[n.blocks_at]
+}
+
+/// The `st_blocks` (512-byte blocks) of `st`: byte 104 on Darwin arm64/Windows, byte 80 on
+/// x86_64 Darwin, byte 64 on Linux and WASM.
+pub fn std.sys.stat_blocks(st: std.sys.CStat) -> i64 {
+    std.sys.stat_blocks_of(st, std.sys.stat_layout())
+}
+
+/// The `st_flags` of `st` at `n`'s offsets.
+pub fn std.sys.stat_flags_of(st: std.sys.CStat, n: std.sys.StatLayout) -> u32 {
+    ((st.words[n.flags_at].to_u64() >> n.flags_shift) & 0xffffffffu64).to_u32()
+}
+
+/// The `st_flags` of `st`: `u32` at byte 116 on Darwin arm64, byte 92 on x86_64 Darwin, `0` on
+/// Linux and WASM.
 pub fn std.sys.stat_flags(st: std.sys.CStat) -> u32 {
     if std.os.target() is .Linux | .Wasm { return 0 }
-    let n: std.sys.StatLayout = std.sys.stat_layout();
-    ((st.words[n.flags_at].to_u64() >> n.flags_shift) & 0xffffffffu64).to_u32()
+    std.sys.stat_flags_of(st, std.sys.stat_layout())
 }
 
 /// Converts POSIX `(tv_sec, tv_nsec)` to signed nanoseconds, saturating at `i64` bounds so
@@ -325,7 +396,7 @@ priv fn timespec_to_ns_sat(sec: i64, nsec: i64) -> i64 {
 pub fn std.sys.stat_meta(st: std.sys.CStat) -> std.sys.Stat {
     let n: std.sys.StatLayout = std.sys.stat_layout();
     let size: i64 = st.words[n.size_at];
-    let mode: u16 = mode_of(st, n);
+    let mode: u16 = std.sys.stat_mode_of(st, n);
     let id = stat_number(st)
     let mtime: std.os.Timespec = stat_timespec_at(st, n.mtime_at)
     let ctime: std.os.Timespec = stat_timespec_at(st, n.ctime_at)

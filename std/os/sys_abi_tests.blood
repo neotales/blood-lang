@@ -697,6 +697,9 @@ priv fn posix_ucontext_sigmask_layout(is_linux: bool, arch: std.os.CpuArch) -> (
 priv fn posix_abi_probe_source() -> str {
     let s: str = "/* generated from Blood's constants; a drift names itself */\n"
     if std.os.linux() { s.push("#define _GNU_SOURCE\n") }
+    // Bare `stat` on x86_64 Darwin writes the legacy 120-byte struct, so the probe must compile
+    // <sys/stat.h> in that shape; the header's default 64-bit-inode struct is not what blood reads.
+    if std.os.macos() && std.os.host_cpu() is std.os.CpuArch.X86_64 { s.push("#define _DARWIN_NO_64_BIT_INODE 1\n") }
     s.push("#include <netdb.h>\n#include <stddef.h>\n#include <errno.h>\n#include <fcntl.h>\n#include <poll.h>\n#include <signal.h>\n")
     s.push("#include <spawn.h>\n#include <sys/file.h>\n#include <sys/ioctl.h>\n#include <sys/mman.h>\n")
     s.push("#include <sys/socket.h>\n#include <sys/stat.h>\n#include <sys/time.h>\n#include <sys/uio.h>\n#include <sys/un.h>\n#include <sys/utsname.h>\n#include <sys/wait.h>\n")
@@ -834,14 +837,14 @@ priv fn posix_abi_probe_source() -> str {
     s.push("_Static_assert(sizeof(struct stat) <= ${std.mem.size_of<std.sys.CStat>()}, \"sizeof stat\");\n")
     s.push("_Static_assert(offsetof(struct stat, st_dev) == 0, \"stat.st_dev\");\n")
     s.push("_Static_assert(sizeof(((struct stat *)0)->st_dev) == $dev_sz, \"sizeof stat.st_dev\");\n")
-    s.push("_Static_assert(offsetof(struct stat, st_rdev) == ${st.rdev_at * 8}, \"stat.st_rdev\");\n")
+    s.push("_Static_assert(offsetof(struct stat, st_rdev) == ${st.rdev_at * 8 + st.rdev_shift / 8}, \"stat.st_rdev\");\n")
     s.push("_Static_assert(sizeof(((struct stat *)0)->st_rdev) == $rdev_sz, \"sizeof stat.st_rdev\");\n")
     s.push("_Static_assert(offsetof(struct stat, st_mode) == $mode_off, \"stat.st_mode\");\n")
     s.push("_Static_assert(offsetof(struct stat, st_nlink) == $nlink_off, \"stat.st_nlink\");\n")
     s.push("_Static_assert(sizeof(((struct stat *)0)->st_nlink) == $nlink_sz, \"sizeof stat.st_nlink\");\n")
     s.push("_Static_assert(offsetof(struct stat, st_size) == ${st.size_at * 8}, \"stat.st_size\");\n")
     s.push("_Static_assert(offsetof(struct stat, st_blocks) == ${st.blocks_at * 8}, \"stat.st_blocks\");\n")
-    s.push("_Static_assert(offsetof(struct stat, st_ino) == ${st.ino_at * 8}, \"stat.st_ino\");\n")
+    s.push("_Static_assert(offsetof(struct stat, st_ino) == ${st.ino_at * 8 + st.ino_shift / 8}, \"stat.st_ino\");\n")
     if std.os.linux() {
         s.push("_Static_assert(offsetof(struct stat, st_atim) == ${st.atime_at * 8}, \"stat.st_atim\");\n")
         s.push("_Static_assert(offsetof(struct stat, st_mtim) == ${st.mtime_at * 8}, \"stat.st_mtim\");\n")
@@ -853,7 +856,10 @@ priv fn posix_abi_probe_source() -> str {
         s.push("_Static_assert(offsetof(struct stat, st_atimespec) == ${st.atime_at * 8}, \"stat.st_atimespec\");\n")
         s.push("_Static_assert(offsetof(struct stat, st_mtimespec) == ${st.mtime_at * 8}, \"stat.st_mtimespec\");\n")
         s.push("_Static_assert(offsetof(struct stat, st_ctimespec) == ${st.ctime_at * 8}, \"stat.st_ctimespec\");\n")
-        s.push("_Static_assert(offsetof(struct stat, st_birthtimespec) == ${(st.mtime_at + 4) * 8}, \"stat.st_birthtimespec\");\n")
+        match st.birth_at {
+            Option.Some(at) => s.push("_Static_assert(offsetof(struct stat, st_birthtimespec) == ${at * 8}, \"stat.st_birthtimespec\");\n"),
+            Option.None => {},
+        }
         s.push("_Static_assert(offsetof(struct stat, st_flags) == $flags_off, \"stat.st_flags\");\n")
         s.push("_Static_assert(sizeof(((struct stat *)0)->st_flags) == 4, \"sizeof stat.st_flags\");\n")
         std.os.sys_abi_tests.row(mut s, "AT_REALDEV", std.os.AT_REALDEV.to_i64())
@@ -1120,7 +1126,16 @@ test "o_nofollow_for and o_directory_for match Darwin, Linux x86_64 and Linux aa
     let ws: std.sys.StatLayout = std.sys.wasi_stat_layout()
     assert ws.rdev_at * 8 == 40 && ws.rdev_mask == 0xffffffffffffffffu64
     let sample: std.sys.CStat = std.sys.zero_stat()
-    sample.words[std.sys.stat_layout().rdev_at] = 0x1234_5678_9abc_def0u64.to_i64()
+    let host_layout: std.sys.StatLayout = std.sys.stat_layout()
+    // Plant `0x9abc_def0` in the layout's rdev slot (word 3 low on arm64 Darwin, word 2 high on
+    // x86_64 Darwin) with garbage in the other half; elsewhere the full 64-bit pattern.
+    if std.os.macos() && host_layout.rdev_shift == 0u64 {
+        sample.words[host_layout.rdev_at] = (0x9abc_def0u64 | (0x1234_5678u64 << 32u64)).to_i64()
+    } else if std.os.macos() {
+        sample.words[host_layout.rdev_at] = ((0x9abc_def0u64 << 32u64) | 0x1234_5678u64).to_i64()
+    } else {
+        sample.words[host_layout.rdev_at] = 0x1234_5678_9abc_def0u64.to_i64()
+    }
     let got_rdev: u64 = std.sys.stat_rdev(sample)
     if std.os.windows() {
         assert got_rdev == 0u64

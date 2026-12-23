@@ -2118,17 +2118,20 @@ test "v0.1.5 R1: stat_time and --sort/--sortr accessed & created order by distin
     st.words[n.mtime_at + 1u64] = 222i64
     st.words[n.ctime_at] = 3_300i64
     st.words[n.ctime_at + 1u64] = 333i64
-    if std.os.macos() {
-        st.words[n.mtime_at + 4u64] = 4_400i64
-        st.words[n.mtime_at + 5u64] = 444i64
+    match n.birth_at {
+        Option.Some(at) => {
+            st.words[at] = 4_400i64
+            st.words[at + 1u64] = 444i64
+        },
+        Option.None => {},
     }
     let (as_, an) = stat_time(st, SortKey.Accessed)
     let (ms, mn) = stat_time(st, SortKey.Modified)
     let (cs, cn) = stat_time(st, SortKey.Created)
     assert as_ == 1_100i64 && an == 111i64
     assert ms == 2_200i64 && mn == 222i64
-    let want_cs: i64 = if std.os.macos() { 4_400i64 } else { 3_300i64 }
-    let want_cn: i64 = if std.os.macos() { 444i64 } else { 333i64 }
+    let want_cs: i64 = if n.birth_at is Option.Some { 4_400i64 } else { 3_300i64 }
+    let want_cn: i64 = if n.birth_at is Option.Some { 444i64 } else { 333i64 }
     assert cs == want_cs && cn == want_cn
     assert as_ != ms && ms != cs && as_ != cs
 

@@ -732,10 +732,10 @@ test "stat_meta saturates extreme pre-1677 and post-2262 timestamps without over
 }
 
 test "stat_birth answers None where birth_at is None, never words 10..11" {
-    // Only macOS's struct stat states st_birthtimespec (word 10); Linux, Windows, and WASM keep
-    // birth_at None (only Windows shares Darwin's other offsets).
+    // Only Darwin arm64's struct stat states st_birthtimespec (word 10); Linux, Windows, WASM,
+    // and legacy x86_64 Darwin keep birth_at None (only Windows shares Darwin arm64's offsets).
     let host: std.sys.StatLayout = std.sys.stat_layout()
-    assert (host.birth_at is Option.Some) == std.os.macos()
+    assert (host.birth_at is Option.Some) == (std.os.macos() && std.os.host_cpu() is std.os.CpuArch.Aarch64)
 
     // Pin the reader itself, on every host: a layout that states no birth time answers None and
     // does not read words 10..11 as a real (0, 0).
@@ -745,6 +745,115 @@ test "stat_birth answers None where birth_at is None, never words 10..11" {
     st.words[11] = 456i64
     assert std.sys.stat_birth_of(st, no_birth) is Option.None
     assert std.sys.stat_birth_of(st, std.sys.wasi_stat_layout()) is Option.None
+    assert std.sys.stat_birth_of(st, std.sys.darwin_stat_layout(std.os.CpuArch.X86_64)) is Option.None
+}
+
+test "darwin_stat_layout x86_64 decodes the legacy 120-byte _DARWIN_NO_64_BIT_INODE struct stat" {
+    let n: std.sys.StatLayout = std.sys.darwin_stat_layout(std.os.CpuArch.X86_64)
+    assert n.dev_mask == 0xffffffffu64
+    assert n.ino_at * 8 + n.ino_shift / 8 == 4 && n.ino_mask == 0xffffffffu64
+    assert n.mode_at * 8 + n.mode_shift.to_u64() / 8 == 8
+    assert n.nlink_at * 8 + n.nlink_shift / 8 == 10 && n.nlink_mask == 65535u64
+    assert n.uid_at * 8 + n.uid_shift / 8 == 12
+    assert n.gid_at * 8 + n.gid_shift / 8 == 16
+    assert n.rdev_at * 8 + n.rdev_shift / 8 == 20 && n.rdev_mask == 0xffffffffu64
+    assert n.atime_at * 8 == 24 && n.mtime_at * 8 == 40 && n.ctime_at * 8 == 56
+    assert n.size_at * 8 == 72 && n.blocks_at * 8 == 80
+    assert n.flags_at * 8 + n.flags_shift / 8 == 92
+    assert n.birth_at is Option.None
+
+    // Synthetic legacy buffer: dev@0, ino@4, mode@8, nlink@10, uid@12, gid@16, rdev@20,
+    // atime@24, mtime@40, ctime@56, size@72, blocks@80, blksize@88, flags@92.
+    let st: std.sys.CStat = std.sys.zero_stat()
+    st.words[0] = (0x9ac1_0001u64 | (0xc22fu64 << 32u64)).to_i64()
+    st.words[1] = (0x81a4u64 | (7u64 << 16u64) | (501u64 << 32u64)).to_i64()
+    st.words[2] = (20u64 | (0x1000_0003u64 << 32u64)).to_i64()
+    st.words[3] = 1_700_000_010i64
+    st.words[4] = 111i64
+    st.words[5] = 1_700_000_020i64
+    st.words[6] = 222i64
+    st.words[7] = 1_700_000_030i64
+    st.words[8] = 333i64
+    st.words[9] = 123_456i64
+    st.words[10] = 16i64
+    st.words[11] = (4096u64 | (0x8000u64 << 32u64)).to_i64()
+
+    assert std.sys.stat_dev_of(st, n) == 0x9ac1_0001u64
+    assert std.sys.stat_ino_of(st, n) == 0xc22fu64
+    assert std.sys.stat_mode_of(st, n) == 0x81a4u16
+    assert (std.sys.stat_mode_of(st, n) & 61440u16) == 32768u16
+    assert std.sys.stat_nlink_of(st, n) == 7u64
+    assert std.sys.stat_uid_of(st, n) == 501u32
+    assert std.sys.stat_gid_of(st, n) == 20u32
+    assert std.sys.stat_rdev_of(st, n) == 0x1000_0003u64
+    assert st.words[n.atime_at] == 1_700_000_010i64 && st.words[n.atime_at + 1u64] == 111i64
+    assert st.words[n.mtime_at] == 1_700_000_020i64 && st.words[n.mtime_at + 1u64] == 222i64
+    assert st.words[n.ctime_at] == 1_700_000_030i64 && st.words[n.ctime_at + 1u64] == 333i64
+    assert std.sys.stat_size_of(st, n) == 123_456i64
+    assert std.sys.stat_blocks_of(st, n) == 16i64
+    assert std.sys.stat_flags_of(st, n) == 0x8000u32
+    assert std.sys.stat_birth_of(st, n) is Option.None
+}
+
+test "darwin_stat_layout aarch64 decodes the 144-byte 64-bit-inode struct stat" {
+    let n: std.sys.StatLayout = std.sys.darwin_stat_layout(std.os.CpuArch.Aarch64)
+    assert n.dev_mask == 0xffffffffu64
+    assert n.ino_at * 8 + n.ino_shift / 8 == 8 && n.ino_mask == 0xffffffffffffffffu64
+    assert n.mode_at * 8 + n.mode_shift.to_u64() / 8 == 4
+    assert n.nlink_at * 8 + n.nlink_shift / 8 == 6 && n.nlink_mask == 65535u64
+    assert n.uid_at * 8 + n.uid_shift / 8 == 16
+    assert n.gid_at * 8 + n.gid_shift / 8 == 20
+    assert n.rdev_at * 8 + n.rdev_shift / 8 == 24 && n.rdev_shift == 0u64 && n.rdev_mask == 0xffffffffu64
+    assert n.atime_at * 8 == 32 && n.mtime_at * 8 == 48 && n.ctime_at * 8 == 64
+    assert n.size_at * 8 == 96 && n.blocks_at * 8 == 104
+    assert n.flags_at * 8 + n.flags_shift / 8 == 116
+    assert n.birth_at == Option.Some(10u64)
+
+    // Synthetic 64-bit-inode buffer: dev@0, mode@4, nlink@6, ino@8, uid@16, gid@20, rdev@24,
+    // atime@32, mtime@48, ctime@64, birth@80, size@96, blocks@104, blksize@112, flags@116.
+    let st: std.sys.CStat = std.sys.zero_stat()
+    st.words[0] = (0x0100_000eu64 | (0x81a4u64 << 32u64) | (7u64 << 48u64)).to_i64()
+    st.words[1] = 0x1234_5678_9abc_def0u64.to_i64()
+    st.words[2] = (501u64 | (20u64 << 32u64)).to_i64()
+    st.words[3] = (0x42u64 | (0xdead_beefu64 << 32u64)).to_i64()
+    st.words[4] = 1_700_000_010i64
+    st.words[5] = 111i64
+    st.words[6] = 1_700_000_020i64
+    st.words[7] = 222i64
+    st.words[8] = 1_700_000_030i64
+    st.words[9] = 333i64
+    st.words[10] = 1_700_000_040i64
+    st.words[11] = 444i64
+    st.words[12] = 123_456i64
+    st.words[13] = 16i64
+    st.words[14] = (4096u64 | (0x8000u64 << 32u64)).to_i64()
+
+    assert std.sys.stat_dev_of(st, n) == 0x0100_000eu64
+    assert std.sys.stat_ino_of(st, n) == 0x1234_5678_9abc_def0u64
+    assert std.sys.stat_mode_of(st, n) == 0x81a4u16
+    assert (std.sys.stat_mode_of(st, n) & 61440u16) == 32768u16
+    assert std.sys.stat_nlink_of(st, n) == 7u64
+    assert std.sys.stat_uid_of(st, n) == 501u32
+    assert std.sys.stat_gid_of(st, n) == 20u32
+    assert std.sys.stat_rdev_of(st, n) == 0x42u64
+    assert st.words[n.atime_at] == 1_700_000_010i64 && st.words[n.atime_at + 1u64] == 111i64
+    assert st.words[n.mtime_at] == 1_700_000_020i64 && st.words[n.mtime_at + 1u64] == 222i64
+    assert st.words[n.ctime_at] == 1_700_000_030i64 && st.words[n.ctime_at + 1u64] == 333i64
+    assert std.sys.stat_size_of(st, n) == 123_456i64
+    assert std.sys.stat_blocks_of(st, n) == 16i64
+    assert std.sys.stat_flags_of(st, n) == 0x8000u32
+    let birth = std.sys.stat_birth_of(st, n)
+    assert birth is Option.Some
+    match birth {
+        Option.Some(t) => assert t.sec == 1_700_000_040i64 && t.nsec == 444i64,
+        Option.None => assert false,
+    }
+    if std.os.macos() {
+        let host: std.sys.StatLayout = std.sys.stat_layout()
+        let want: std.sys.StatLayout = std.sys.darwin_stat_layout(std.os.host_cpu())
+        assert host.mode_at == want.mode_at && host.ino_at == want.ino_at && host.ino_shift == want.ino_shift
+        assert host.rdev_at == want.rdev_at && host.rdev_shift == want.rdev_shift && host.birth_at == want.birth_at
+    }
 }
 
 priv layer EpochZeroHostFs: std.sys.Fs {
