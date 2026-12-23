@@ -1,16 +1,23 @@
-name: Windows Release
+name: Release
 
-# Windows-only release pipeline for neotales/blood-lang.
+# Multi-target release pipeline for neotales/blood-lang.
 #
 # Dispatch-only by design: pushes, pull requests, and schedules never fire
 # this workflow, so a release is always an explicit operator action.
-# Emits Win64 LLVM IR on Linux with the pinned upstream seed, cold-builds
-# blood0.exe on Windows from that IR, rebuilds blood.exe / bdev.exe and the
-# sealed std-store natively, packages the archive, smoke-tests the packaged
-# install, and (unless publish_release is false) upserts the GitHub Release.
+# Emits LLVM IR for all three targets on Linux with the pinned upstream
+# seed, cold-builds blood0 natively on each target runner from that IR,
+# rebuilds blood / blood-dev (bdev) and the sealed std-store natively,
+# packages each archive, smoke-tests the packaged install, and (unless
+# publish_release is false) upserts the GitHub Release with one combined
+# SHA256SUMS.txt covering every archive.
+#
+# Targets:
+#   windows-x86_64  x86_64-pc-windows-msvc   on windows-2025
+#   windows-arm64   aarch64-pc-windows-msvc  on windows-11-arm
+#   macos-x86_64    x86_64-apple-darwin      on macos-15-intel
 #
 # No dependency caching anywhere: release builds must be reproducible from
-# pinned inputs only (seed tarball + SHA256SUMS, LLVM 21.1.8 tarball).
+# pinned inputs only (seed tarball + SHA256SUMS, LLVM 21.1.8 tarballs).
 on:
   workflow_dispatch:
     inputs:
@@ -30,13 +37,12 @@ permissions:
 
 env:
   LLVM_VERSION: "21.1.8"
-  LLVM_WIN64_ARCHIVE: "clang+llvm-21.1.8-x86_64-pc-windows-msvc.tar.xz"
 
 jobs:
-  emit-win64-ir:
-    name: Emit Win64 LLVM IR (ubuntu-24.04)
+  emit-ir:
+    name: Emit bootstrap LLVM IR for all targets (ubuntu-24.04)
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     outputs:
       blood_version: ${{ steps.version.outputs.blood_version }}
     steps:
@@ -91,40 +97,94 @@ jobs:
             *) echo "::error::seed reports '$ver', expected blood $BLOOD_VERSION"; exit 1 ;;
           esac
 
-      - name: Stage bootstrap workspace and emit x86_64-pc-windows-msvc LLVM IR
+      # Stage the bootstrap workspace once, then emit IR for every target
+      # into its own tree with its own compiler database (BLOOD_OBJ_CACHE=0
+      # plus a per-target --db, so no object can cross targets).
+      - name: Stage bootstrap workspace and emit LLVM IR for all three targets
         run: |
           set -euo pipefail
           unset BLOOD_DB B2_DB BLOOD_STD_STORE B2_STD_STORE BLOOD_QUERY_V2 B2_QUERY_V2 || true
-          rm -rf "$RUNNER_TEMP/bootstrap-ws" "$RUNNER_TEMP/k2-emit-store" "$RUNNER_TEMP/win-ir"
+          rm -rf "$RUNNER_TEMP/bootstrap-ws" \
+                 "$RUNNER_TEMP/store-win-x86_64" "$RUNNER_TEMP/store-win-arm64" "$RUNNER_TEMP/store-macos-x86_64" \
+                 "$RUNNER_TEMP/win-x86_64-ir" "$RUNNER_TEMP/win-arm64-ir" "$RUNNER_TEMP/macos-x86_64-ir"
           sh tools/stage-bootstrap-ws.sh "$RUNNER_TEMP/bootstrap-ws"
-          mkdir -p "$RUNNER_TEMP/win-ir/blood"
-          (cd "$RUNNER_TEMP/bootstrap-ws" && BLOOD_STD_STORE=0 BLOOD_OBJ_CACHE=0 blood --db "$RUNNER_TEMP/k2-emit-store" build --emit-ir --target x86_64-pc-windows-msvc blood.drive.main -o "$RUNNER_TEMP/win-ir/blood")
-          dir="$RUNNER_TEMP/win-ir/blood"
-          test -f "$dir/MANIFEST.txt" || { echo "::error::no MANIFEST.txt in emitted IR"; exit 1; }
-          test -f "$dir/bootstrap.ps1" || { echo "::error::no bootstrap.ps1 (not a Windows emit)"; exit 1; }
-          grep -qx 'target: x86_64-pc-windows-msvc' "$dir/MANIFEST.txt" || { echo "::error::MANIFEST.txt target is not x86_64-pc-windows-msvc"; exit 1; }
-          shards=$(grep -cE '^[0-9]{4}-[^ ]+\.ll [0-9]' "$dir/MANIFEST.txt" || true)
-          [ "$shards" -gt 0 ] || { echo "::error::MANIFEST.txt lists no .ll shards"; exit 1; }
-          printf 'blood: %s IR shard(s)\n' "$shards"
 
-      - name: Upload Win64 bootstrap IR
+          emit_one() {
+            # $1 = target triple, $2 = output tree, $3 = bootstrap file, $4 = store dir
+            target="$1"; out="$2"; bootstrap_file="$3"; store="$4"
+            mkdir -p "$out/blood"
+            (cd "$RUNNER_TEMP/bootstrap-ws" && BLOOD_STD_STORE=0 BLOOD_OBJ_CACHE=0 blood --db "$store" build --emit-ir --target "$target" blood.drive.main -o "$out/blood")
+            dir="$out/blood"
+            test -f "$dir/MANIFEST.txt" || { echo "::error::no MANIFEST.txt in emitted IR for $target"; exit 1; }
+            test -f "$dir/$bootstrap_file" || { echo "::error::no $bootstrap_file in emitted IR for $target"; exit 1; }
+            grep -qx "target: $target" "$dir/MANIFEST.txt" || { echo "::error::MANIFEST.txt target is not $target"; exit 1; }
+            shards=$(grep -cE '^[0-9]{4}-[^ ]+\.ll [0-9]' "$dir/MANIFEST.txt" || true)
+            [ "$shards" -gt 0 ] || { echo "::error::MANIFEST.txt lists no .ll shards for $target"; exit 1; }
+            printf '%s: %s IR shard(s)\n' "$target" "$shards"
+          }
+
+          emit_one x86_64-pc-windows-msvc  "$RUNNER_TEMP/win-x86_64-ir"   bootstrap.ps1 "$RUNNER_TEMP/store-win-x86_64"
+          emit_one aarch64-pc-windows-msvc "$RUNNER_TEMP/win-arm64-ir"    bootstrap.ps1 "$RUNNER_TEMP/store-win-arm64"
+          emit_one x86_64-apple-darwin     "$RUNNER_TEMP/macos-x86_64-ir" bootstrap.sh  "$RUNNER_TEMP/store-macos-x86_64"
+
+      - name: Upload windows-x86_64 bootstrap IR
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: win64-bootstrap-ir
-          path: ${{ runner.temp }}/win-ir
+          name: win-x86_64-bootstrap-ir
+          path: ${{ runner.temp }}/win-x86_64-ir
+          retention-days: 1
+
+      - name: Upload windows-arm64 bootstrap IR
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: win-arm64-bootstrap-ir
+          path: ${{ runner.temp }}/win-arm64-ir
+          retention-days: 1
+
+      - name: Upload macos-x86_64 bootstrap IR
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: macos-x86_64-bootstrap-ir
+          path: ${{ runner.temp }}/macos-x86_64-ir
           retention-days: 1
 
   build-windows:
-    name: Build and package Windows release (windows-2025)
-    needs: emit-win64-ir
-    runs-on: windows-2025
+    name: Build and package Windows ${{ matrix.arch }} release (${{ matrix.runner }})
+    needs: emit-ir
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: windows-2025
+            target: x86_64-pc-windows-msvc
+            vs_arch: amd64
+            host_arch: amd64
+            pe_machine: "0x8664"
+            llvm_archive: "clang+llvm-21.1.8-x86_64-pc-windows-msvc.tar.xz"
+            ir_artifact: win-x86_64-bootstrap-ir
+          - arch: arm64
+            runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            vs_arch: arm64
+            host_arch: arm64
+            pe_machine: "0xAA64"
+            llvm_archive: "clang+llvm-21.1.8-aarch64-pc-windows-msvc.tar.xz"
+            ir_artifact: win-arm64-bootstrap-ir
     defaults:
       run:
         shell: pwsh
     env:
-      BLOOD_VERSION: ${{ needs.emit-win64-ir.outputs.blood_version }}
+      BLOOD_VERSION: ${{ needs.emit-ir.outputs.blood_version }}
       BLOOD_WIN_DIRECT_LLD: "1"
+      WIN_ARCH: ${{ matrix.arch }}
+      WIN_TARGET: ${{ matrix.target }}
+      WIN_PE_MACHINE: ${{ matrix.pe_machine }}
+      VS_ARCH: ${{ matrix.vs_arch }}
+      VS_HOST_ARCH: ${{ matrix.host_arch }}
+      LLVM_ARCHIVE: ${{ matrix.llvm_archive }}
     steps:
       - name: Configure Git LF endings before checkout
         run: |
@@ -144,15 +204,27 @@ jobs:
             try { Add-MpPreference -ExclusionPath $p -ErrorAction Stop } catch { Write-Warning "Defender exclusion skipped for ${p}: $_" }
           }
 
-      - name: Locate MSVC & Windows SDK (vswhere + Enter-VsDevShell amd64)
+      - name: Locate MSVC & Windows SDK (vswhere + Enter-VsDevShell ${{ matrix.vs_arch }})
         run: |
           $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
           if (-not (Test-Path -LiteralPath $vswhere)) { throw "vswhere.exe not found at $vswhere" }
-          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-          if ([string]::IsNullOrWhiteSpace($vsPath)) { throw "No Visual Studio installation with VC.Tools.x86.x64 found." }
+          $reqs = if ($env:WIN_ARCH -eq 'arm64') {
+            @('Microsoft.VisualStudio.Component.VC.Tools.ARM64', 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64')
+          } else {
+            @('Microsoft.VisualStudio.Component.VC.Tools.x86.x64')
+          }
+          $vsPath = $null
+          foreach ($req in $reqs) {
+            $vsPath = & $vswhere -latest -products * -requires $req -property installationPath
+            if (-not [string]::IsNullOrWhiteSpace($vsPath)) { break }
+          }
+          if ([string]::IsNullOrWhiteSpace($vsPath)) {
+            $vsPath = & $vswhere -latest -products * -property installationPath
+          }
+          if ([string]::IsNullOrWhiteSpace($vsPath)) { throw "No Visual Studio installation found." }
           Import-Module (Join-Path $vsPath "Common7\Tools\Microsoft.VisualStudio.DevShell.dll")
           $beforePath = $env:PATH -split ';'
-          Enter-VsDevShell -VsInstallPath $vsPath -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+          Enter-VsDevShell -VsInstallPath $vsPath -Arch $env:VS_ARCH -HostArch $env:VS_HOST_ARCH -SkipAutomaticLocation | Out-Null
           $beforeSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
           foreach ($p in $beforePath) { if ($p) { [void]$beforeSet.Add($p) } }
           foreach ($p in ($env:PATH -split ';')) {
@@ -166,7 +238,7 @@ jobs:
               "$v=$val" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
             }
           }
-          Write-Host "Entered VsDevShell amd64: $vsPath (SDK $($env:WindowsSDKVersion))"
+          Write-Host "Entered VsDevShell $($env:VS_ARCH): $vsPath (SDK $($env:WindowsSDKVersion))"
 
       - name: Provision LLVM ${{ env.LLVM_VERSION }} and export paths
         run: |
@@ -174,8 +246,8 @@ jobs:
           $llvmBin = Join-Path $llvmRoot "bin"
           if (-not (Test-Path -LiteralPath (Join-Path $llvmBin "clang.exe"))) {
             New-Item -ItemType Directory -Force -Path $llvmRoot | Out-Null
-            $archive = Join-Path $env:RUNNER_TEMP $env:LLVM_WIN64_ARCHIVE
-            $url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-$($env:LLVM_VERSION)/$($env:LLVM_WIN64_ARCHIVE)"
+            $archive = Join-Path $env:RUNNER_TEMP $env:LLVM_ARCHIVE
+            $url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-$($env:LLVM_VERSION)/$($env:LLVM_ARCHIVE)"
             Write-Host "Downloading $url ..."
             curl.exe -fsSL --retry 3 --retry-delay 5 -o $archive $url
             if ($LASTEXITCODE -ne 0) { throw "Failed to download LLVM $($env:LLVM_VERSION) ($LASTEXITCODE)" }
@@ -195,10 +267,10 @@ jobs:
           & (Join-Path $llvmBin "lld-link.exe") --version
           if ($LASTEXITCODE -ne 0) { throw "lld-link.exe --version failed ($LASTEXITCODE)" }
 
-      - name: Download Win64 bootstrap IR
+      - name: Download ${{ matrix.arch }} bootstrap IR (${{ matrix.ir_artifact }})
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: win64-bootstrap-ir
+          name: ${{ matrix.ir_artifact }}
           path: ${{ runner.temp }}/win-ir
 
       # The generated bootstrap.ps1 compiles every shard/native C source in a
@@ -214,6 +286,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "bootstrap.ps1 failed ($LASTEXITCODE)" }
           $blood0 = Join-Path $irDir "blood0.exe"
           if (-not (Test-Path -LiteralPath $blood0 -PathType Leaf)) { throw "bootstrap.ps1 did not produce $blood0" }
+          $expectedMachine = [System.Convert]::ToUInt16($env:WIN_PE_MACHINE.Replace('0x', ''), 16)
+          $b = [System.IO.File]::ReadAllBytes($blood0)
+          $peOff = [System.BitConverter]::ToInt32($b, 0x3C)
+          $machine = [System.BitConverter]::ToUInt16($b, $peOff + 4)
+          if ($b[0] -ne 0x4D -or $b[1] -ne 0x5A -or $machine -ne $expectedMachine) {
+            throw "blood0.exe has wrong PE machine for $($env:WIN_ARCH) (expected $($env:WIN_PE_MACHINE), got 0x$($machine.ToString('X4')))"
+          }
+          Write-Host "PE machine verified for blood0.exe: $($env:WIN_PE_MACHINE)"
           $b0Ver = (& $blood0 --version | Out-String).Trim()
           if ($LASTEXITCODE -ne 0) { throw "blood0.exe --version failed ($LASTEXITCODE)" }
           Write-Host "blood0: $b0Ver"
@@ -236,16 +316,17 @@ jobs:
           $env:BLOOD_OBJ_CACHE = "0"
           $env:NO_COLOR = "1"
 
+          $expectedMachine = [System.Convert]::ToUInt16($env:WIN_PE_MACHINE.Replace('0x', ''), 16)
           function Assert-Pe32Plus {
             param([string]$ExePath)
             $b = [System.IO.File]::ReadAllBytes($ExePath)
             $peOff = [System.BitConverter]::ToInt32($b, 0x3C)
             $machine = [System.BitConverter]::ToUInt16($b, $peOff + 4)
             $magic = [System.BitConverter]::ToUInt16($b, $peOff + 24)
-            if ($b[0] -ne 0x4D -or $b[1] -ne 0x5A -or $machine -ne 0x8664 -or $magic -ne 0x020B) {
-              throw "Invalid PE32+ x64 image: $ExePath (machine=0x$($machine.ToString('X4')), magic=0x$($magic.ToString('X4')))"
+            if ($b[0] -ne 0x4D -or $b[1] -ne 0x5A -or $machine -ne $expectedMachine -or $magic -ne 0x020B) {
+              throw "Invalid PE32+ image for $($env:WIN_ARCH) (expected machine $($env:WIN_PE_MACHINE)): $ExePath (machine=0x$($machine.ToString('X4')), magic=0x$($magic.ToString('X4')))"
             }
-            Write-Host "PE32+ x64 verified: $ExePath ($($b.Length) bytes)"
+            Write-Host "PE32+ $($env:WIN_PE_MACHINE) verified: $ExePath ($($b.Length) bytes)"
           }
 
           $repoRoot = [System.IO.Path]::GetFullPath((Get-Location).Path)
@@ -328,7 +409,7 @@ jobs:
           if (Test-Path -LiteralPath $store1) { Remove-Item -LiteralPath $store1 -Recurse -Force }
           Push-Location -LiteralPath $bootWs
           try {
-            & $blood0 --db $store1 build blood.drive.main --target x86_64-pc-windows-msvc -o $bloodExe
+            & $blood0 --db $store1 build blood.drive.main --target $env:WIN_TARGET -o $bloodExe
             $rc = $LASTEXITCODE
           } finally { Pop-Location }
           if ($rc -ne 0) { throw "blood0 build blood.drive.main failed ($rc)" }
@@ -361,7 +442,7 @@ jobs:
           New-StagedWorkspace -DstDir $bdevWs -Members @("std", "pkg/binfmt", "pkg/tar", "apps/bdev") -WorkspaceDecl 'Workspace { members: ["std", "pkg/binfmt", "pkg/tar", "apps/bdev"] }'
           Push-Location -LiteralPath $bdevWs
           try {
-            & $bloodExe --db $bdevDb build bdev.main -o $bdevExe
+            & $bloodExe --db $bdevDb build bdev.main --target $env:WIN_TARGET -o $bdevExe
             $rc = $LASTEXITCODE
           } finally { Pop-Location }
           if ($rc -ne 0) { throw "blood build bdev.main failed ($rc)" }
@@ -373,7 +454,7 @@ jobs:
           "NATIVE_BDEV_EXE=$bdevExe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "STD_STORE_DIR=$stdStore" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
-      - name: Package Windows release archive
+      - name: Package Windows ${{ matrix.arch }} release archive
         run: |
           $ErrorActionPreference = 'Stop'
           $distDir = Join-Path $env:RUNNER_TEMP "dist"
@@ -382,9 +463,10 @@ jobs:
             -BloodExe $env:NATIVE_BLOOD_EXE `
             -BdevExe $env:NATIVE_BDEV_EXE `
             -StdStoreDir $env:STD_STORE_DIR `
+            -Arch $env:WIN_ARCH `
             -OutDir $distDir
           if ($LASTEXITCODE -ne 0) { throw "package-windows.ps1 failed ($LASTEXITCODE)" }
-          $zipPath = Join-Path $distDir "blood-$($env:BLOOD_VERSION)-windows-x86_64.zip"
+          $zipPath = Join-Path $distDir "blood-$($env:BLOOD_VERSION)-windows-$($env:WIN_ARCH).zip"
           if (-not (Test-Path -LiteralPath $zipPath -PathType Leaf)) { throw "packaged archive not found: $zipPath" }
           Get-ChildItem -LiteralPath $distDir | Select-Object Name, Length
 
@@ -392,7 +474,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $distDir = Join-Path $env:RUNNER_TEMP "dist"
-          $zipPath = Join-Path $distDir "blood-$($env:BLOOD_VERSION)-windows-x86_64.zip"
+          $zipPath = Join-Path $distDir "blood-$($env:BLOOD_VERSION)-windows-$($env:WIN_ARCH).zip"
           $sumsPath = Join-Path $distDir "SHA256SUMS.txt"
           $smoke = Join-Path $env:RUNNER_TEMP "smoke"
           if (Test-Path -LiteralPath $smoke) { Remove-Item -LiteralPath $smoke -Recurse -Force }
@@ -438,16 +520,196 @@ jobs:
           } finally { Pop-Location }
           Write-Host "Packaged-install smoke passed."
 
-      - name: Upload Windows release dist
+      - name: Upload Windows ${{ matrix.arch }} release dist
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: blood-windows-x86_64-dist
+          name: blood-windows-${{ matrix.arch }}-dist
+          path: ${{ runner.temp }}/dist
+          retention-days: 7
+
+  build-macos-x86_64:
+    name: Build and package macOS x86_64 release (macos-15-intel)
+    needs: emit-ir
+    runs-on: macos-15-intel
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      BLOOD_VERSION: ${{ needs.emit-ir.outputs.blood_version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download macos-x86_64 bootstrap IR
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: macos-x86_64-bootstrap-ir
+          path: ${{ runner.temp }}/mac-ir
+
+      # bootstrap.sh compiles every shard/native C source with clang alone
+      # (CC=clang: the manifest's clang-23 is not on this runner) and links
+      # blood0. The emitted cflags already carry
+      # --target=x86_64-apple-macosx15.0, and this runner is x86_64.
+      - name: Cold-build blood0 from IR via bootstrap.sh
+        run: |
+          set -euo pipefail
+          ir_dir="$RUNNER_TEMP/mac-ir/blood"
+          test -f "$ir_dir/bootstrap.sh" || { echo "::error::no bootstrap.sh (not a macOS emit) in $ir_dir"; exit 1; }
+          test -f "$ir_dir/MANIFEST.txt" || { echo "::error::no MANIFEST.txt in $ir_dir"; exit 1; }
+          grep -qx 'target: x86_64-apple-darwin' "$ir_dir/MANIFEST.txt" || { echo "::error::MANIFEST.txt target is not x86_64-apple-darwin"; exit 1; }
+          chmod +x "$ir_dir/bootstrap.sh"
+          (cd "$ir_dir" && CC=clang sh bootstrap.sh)
+          test -x "$ir_dir/blood0" || { echo "::error::bootstrap.sh did not produce an executable blood0"; exit 1; }
+          file "$ir_dir/blood0"
+          file "$ir_dir/blood0" | grep -qi 'x86_64' || { echo "::error::blood0 is not an x86_64 Mach-O"; exit 1; }
+          b0_ver="$("$ir_dir/blood0" --version | head -n 1)"
+          echo "blood0: $b0_ver"
+          case "$b0_ver" in
+            "blood $BLOOD_VERSION "* | "blood $BLOOD_VERSION") ;;
+            *) echo "::error::blood0 reports '$b0_ver', expected blood $BLOOD_VERSION"; exit 1 ;;
+          esac
+
+      # Sealed std-store binds the exact bytes of the stripped, ad-hoc
+      # signed blood binary, so strip+sign blood before sealing (matching
+      # tools/build-macos-tarball.sh and docs/releasing.md), then build
+      # blood-dev with the staged blood.
+      - name: Build blood, seal std-store, and build blood-dev natively from blood0
+        run: |
+          set -euo pipefail
+          unset BLOOD_DB B2_DB BLOOD_QUERY_V2 B2_QUERY_V2 BLOOD_STD_STORE B2_STD_STORE || true
+          export BLOOD_STD_STORE=0 BLOOD_OBJ_CACHE=0 NO_COLOR=1
+          rm -rf "$RUNNER_TEMP/bootstrap-ws" "$RUNNER_TEMP/store-blood" "$RUNNER_TEMP/store-bdev" \
+                 "$RUNNER_TEMP/native" "$RUNNER_TEMP/stage" "$RUNNER_TEMP/bdev-ws"
+          sh tools/stage-bootstrap-ws.sh "$RUNNER_TEMP/bootstrap-ws"
+          mkdir -p "$RUNNER_TEMP/native" "$RUNNER_TEMP/stage"
+
+          blood0="$RUNNER_TEMP/mac-ir/blood/blood0"
+          (cd "$RUNNER_TEMP/bootstrap-ws" && "$blood0" --db "$RUNNER_TEMP/store-blood" build blood.drive.main --target x86_64-apple-darwin -o "$RUNNER_TEMP/native/blood")
+          file "$RUNNER_TEMP/native/blood"
+          file "$RUNNER_TEMP/native/blood" | grep -qi 'x86_64' || { echo "::error::native blood is not x86_64"; exit 1; }
+          ver="$("$RUNNER_TEMP/native/blood" --version | head -n 1)"
+          echo "native blood: $ver"
+          case "$ver" in
+            "blood $BLOOD_VERSION "* | "blood $BLOOD_VERSION") ;;
+            *) echo "::error::native blood reports '$ver', expected blood $BLOOD_VERSION"; exit 1 ;;
+          esac
+
+          cp "$RUNNER_TEMP/native/blood" "$RUNNER_TEMP/stage/blood"
+          chmod 0755 "$RUNNER_TEMP/stage/blood"
+          strip -x "$RUNNER_TEMP/stage/blood"
+          codesign --force --sign - --timestamp=none "$RUNNER_TEMP/stage/blood"
+          codesign --verify --verbose=2 "$RUNNER_TEMP/stage/blood" >/dev/null
+          ver="$("$RUNNER_TEMP/stage/blood" --version | head -n 1)"
+          case "$ver" in
+            "blood $BLOOD_VERSION "* | "blood $BLOOD_VERSION") ;;
+            *) echo "::error::stripped blood reports '$ver', expected blood $BLOOD_VERSION"; exit 1 ;;
+          esac
+
+          (cd "$RUNNER_TEMP/bootstrap-ws" && "$RUNNER_TEMP/stage/blood" build --std-store "$RUNNER_TEMP/stage/std-store")
+          test -s "$RUNNER_TEMP/stage/std-store/sysroot.k2" || { echo "::error::sealed std-store holds no K2 manifest (sysroot.k2)"; exit 1; }
+          leaked=$(find "$RUNNER_TEMP/stage/std-store" \( -name '.blood-tmp-*' -o -name '._*' \) -print)
+          [ -z "$leaked" ] || { echo "::error::sealed std-store leaked temp files: $leaked"; exit 1; }
+          # The seal leaves std-store read-only; ship it user-writable (the
+          # seal binds bytes, not modes).
+          chmod -R u+rwX,go+rX,go-w "$RUNNER_TEMP/stage/std-store"
+
+          mkdir -p "$RUNNER_TEMP/bdev-ws/pkg" "$RUNNER_TEMP/bdev-ws/apps"
+          cp -R std "$RUNNER_TEMP/bdev-ws/std"
+          cp -R pkg/binfmt pkg/tar "$RUNNER_TEMP/bdev-ws/pkg/"
+          cp -R apps/bdev "$RUNNER_TEMP/bdev-ws/apps/bdev"
+          printf 'Workspace { members: ["std", "pkg/binfmt", "pkg/tar", "apps/bdev"] }\n' > "$RUNNER_TEMP/bdev-ws/workspace.blood"
+          (cd "$RUNNER_TEMP/bdev-ws" && "$RUNNER_TEMP/stage/blood" --db "$RUNNER_TEMP/store-bdev" build bdev.main --target x86_64-apple-darwin -o "$RUNNER_TEMP/stage/blood-dev")
+          chmod 0755 "$RUNNER_TEMP/stage/blood-dev"
+          strip -x "$RUNNER_TEMP/stage/blood-dev"
+          codesign --force --sign - --timestamp=none "$RUNNER_TEMP/stage/blood-dev"
+          codesign --verify --verbose=2 "$RUNNER_TEMP/stage/blood-dev" >/dev/null
+          file "$RUNNER_TEMP/stage/blood-dev"
+          file "$RUNNER_TEMP/stage/blood-dev" | grep -qi 'x86_64' || { echo "::error::blood-dev is not x86_64"; exit 1; }
+          dev_ver="$("$RUNNER_TEMP/stage/blood-dev" --version | head -n 1)"
+          echo "blood-dev: $dev_ver"
+          case "$dev_ver" in
+            'bdev '* | 'blood-dev '*) ;;
+            *) echo "::error::blood-dev reports '$dev_ver', expected bdev/blood-dev version"; exit 1 ;;
+          esac
+
+      # Flat layout matching upstream blood-<ver>-macos-arm64.tar.gz (and
+      # tools/build-linux-compiler-release.sh): blood, blood-dev,
+      # std-store/, share/, LICENSE, README.md, THIRD-PARTY-NOTICES.md,
+      # UNICODE-LICENSE.txt at the archive root. share/ and the stamped
+      # README.md come from tools/stage-compiler-share.sh. install.sh is
+      # not used for the smoke test: its detect_host has no Darwin x86_64
+      # entry, so the unpacked tarball is exercised directly instead.
+      - name: Stage share/docs and package macos-x86_64 tarball
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/stage"
+          dist="$RUNNER_TEMP/dist"
+          mkdir -p "$dist"
+          sh tools/stage-compiler-share.sh --stage --root "$GITHUB_WORKSPACE" --version "$BLOOD_VERSION" \
+            --bdev "$stage/blood-dev" --share-out "$stage/share" --readme-out "$stage/README.md"
+          cp LICENSE UNICODE-LICENSE.txt THIRD-PARTY-NOTICES.md "$stage/"
+          chmod 0644 "$stage/LICENSE" "$stage/UNICODE-LICENSE.txt" "$stage/THIRD-PARTY-NOTICES.md" "$stage/README.md"
+          find "$stage" -name '._*' -delete
+          find "$stage" -name '.DS_Store' -delete
+          archive="blood-${BLOOD_VERSION}-macos-x86_64.tar.gz"
+          COPYFILE_DISABLE=1 tar -czf "$dist/$archive" -C "$stage" \
+            blood blood-dev std-store share LICENSE README.md THIRD-PARTY-NOTICES.md UNICODE-LICENSE.txt
+          (cd "$dist" && shasum -a 256 "$archive" > SHA256SUMS.txt)
+          for req in blood blood-dev std-store/sysroot.k2 share/skill/SKILL.md LICENSE README.md THIRD-PARTY-NOTICES.md UNICODE-LICENSE.txt; do
+            tar -tzf "$dist/$archive" | grep -qx "$req" || { echo "::error::archive is missing $req"; exit 1; }
+          done
+          ls -lh "$dist"
+
+      - name: Smoke-test unpacked tarball (version, new, load, test, build, run)
+        run: |
+          set -euo pipefail
+          unset BLOOD_STD_STORE B2_STD_STORE BLOOD_DB B2_DB || true
+          dist="$RUNNER_TEMP/dist"
+          archive="blood-${BLOOD_VERSION}-macos-x86_64.tar.gz"
+          smoke="$RUNNER_TEMP/smoke"
+          rm -rf "$smoke"
+          mkdir -p "$smoke/extracted" "$smoke/proj"
+          (cd "$dist" && shasum -a 256 -c SHA256SUMS.txt)
+          tar -xzf "$dist/$archive" -C "$smoke/extracted"
+          test -x "$smoke/extracted/blood" || { echo "::error::extracted blood is not executable"; exit 1; }
+          test -x "$smoke/extracted/blood-dev" || { echo "::error::extracted blood-dev is not executable"; exit 1; }
+          test -s "$smoke/extracted/std-store/sysroot.k2" || { echo "::error::extracted std-store holds no sysroot.k2"; exit 1; }
+          file "$smoke/extracted/blood"
+          file "$smoke/extracted/blood" | grep -qi 'x86_64' || { echo "::error::packaged blood is not x86_64"; exit 1; }
+          blood="$smoke/extracted/blood"
+          ver="$("$blood" --version | head -n 1)"
+          echo "installed: $ver"
+          case "$ver" in
+            "blood $BLOOD_VERSION "* | "blood $BLOOD_VERSION") ;;
+            *) echo "::error::installed blood reports '$ver', expected blood $BLOOD_VERSION"; exit 1 ;;
+          esac
+          dev_ver="$("$smoke/extracted/blood-dev" --version | head -n 1)"
+          echo "installed blood-dev: $dev_ver"
+          (cd "$smoke/proj" && "$blood" new hello)
+          {
+            cd "$smoke/proj/hello"
+            "$blood" load .
+            "$blood" test
+            "$blood" build hello.main -o hello
+            run_out="$(./hello)"
+            echo "hello: $run_out"
+            [ "$run_out" = "hello from hello" ] || { echo "::error::unexpected hello output: '$run_out'"; exit 1; }
+          }
+          echo "Packaged-tarball smoke passed."
+
+      - name: Upload macos-x86_64 release dist
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: blood-macos-x86_64-dist
           path: ${{ runner.temp }}/dist
           retention-days: 7
 
   publish-release:
     name: Publish GitHub Release (ubuntu-24.04)
-    needs: [emit-win64-ir, build-windows]
+    needs: [emit-ir, build-windows, build-macos-x86_64]
     if: inputs.publish_release
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -456,15 +718,27 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
-      BLOOD_VERSION: ${{ needs.emit-win64-ir.outputs.blood_version }}
+      BLOOD_VERSION: ${{ needs.emit-ir.outputs.blood_version }}
     steps:
-      - name: Download Windows release dist
+      - name: Download windows-x86_64 release dist
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: blood-windows-x86_64-dist
-          path: ${{ runner.temp }}/dist
+          path: ${{ runner.temp }}/dist-win-x86_64
 
-      - name: Verify checksums and create or update the release
+      - name: Download windows-arm64 release dist
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: blood-windows-arm64-dist
+          path: ${{ runner.temp }}/dist-win-arm64
+
+      - name: Download macos-x86_64 release dist
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: blood-macos-x86_64-dist
+          path: ${{ runner.temp }}/dist-macos-x86_64
+
+      - name: Verify checksums, build combined SHA256SUMS.txt, and create or update the release
         env:
           INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
@@ -474,16 +748,26 @@ jobs:
             echo "::error::Invalid release_tag '$tag' (expected vX.Y.Z with optional -.suffix)"
             exit 1
           fi
-          dist="$RUNNER_TEMP/dist"
-          archive="blood-${BLOOD_VERSION}-windows-x86_64.zip"
-          test -f "$dist/$archive" || { echo "::error::missing $archive in downloaded dist"; exit 1; }
-          test -f "$dist/SHA256SUMS.txt" || { echo "::error::missing SHA256SUMS.txt in downloaded dist"; exit 1; }
-          (cd "$dist" && sha256sum --check --strict SHA256SUMS.txt)
+          win_x64="blood-${BLOOD_VERSION}-windows-x86_64.zip"
+          win_arm64="blood-${BLOOD_VERSION}-windows-arm64.zip"
+          mac_x64="blood-${BLOOD_VERSION}-macos-x86_64.tar.gz"
+          release_dir="$RUNNER_TEMP/release"
+          mkdir -p "$release_dir"
+          for spec in "$RUNNER_TEMP/dist-win-x86_64:$win_x64" "$RUNNER_TEMP/dist-win-arm64:$win_arm64" "$RUNNER_TEMP/dist-macos-x86_64:$mac_x64"; do
+            dir="${spec%%:*}"; archive="${spec#*:}"
+            test -f "$dir/$archive" || { echo "::error::missing $archive in downloaded dist $dir"; exit 1; }
+            test -f "$dir/SHA256SUMS.txt" || { echo "::error::missing SHA256SUMS.txt in downloaded dist $dir"; exit 1; }
+            (cd "$dir" && sha256sum --check --strict SHA256SUMS.txt)
+            cp "$dir/$archive" "$release_dir/$archive"
+          done
+          (cd "$release_dir" && sha256sum "$win_x64" "$win_arm64" "$mac_x64" > SHA256SUMS.txt)
+          (cd "$release_dir" && sha256sum --check --strict SHA256SUMS.txt)
+          cat "$release_dir/SHA256SUMS.txt"
           if gh release view "$tag" >/dev/null 2>&1; then
             echo "Release $tag exists; uploading assets with --clobber (idempotent re-publish)."
-            gh release upload "$tag" "$dist/$archive" "$dist/SHA256SUMS.txt" --clobber
+            gh release upload "$tag" "$release_dir/$win_x64" "$release_dir/$win_arm64" "$release_dir/$mac_x64" "$release_dir/SHA256SUMS.txt" --clobber
           else
             echo "Creating release $tag at $GITHUB_SHA."
-            gh release create "$tag" "$dist/$archive" "$dist/SHA256SUMS.txt" \
+            gh release create "$tag" "$release_dir/$win_x64" "$release_dir/$win_arm64" "$release_dir/$mac_x64" "$release_dir/SHA256SUMS.txt" \
               --title "$tag" --target "$GITHUB_SHA" --generate-notes
           fi
