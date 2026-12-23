@@ -57,15 +57,15 @@ function Resolve-CanonicalWindowsArch {
         "x86_64"  { return [pscustomobject]@{ Name = "x86_64";  Machine = [uint16]0x8664 } }
         "amd64"   { return [pscustomobject]@{ Name = "x86_64";  Machine = [uint16]0x8664 } }
         "x64"     { return [pscustomobject]@{ Name = "x86_64";  Machine = [uint16]0x8664 } }
-        "arm64"   { return [pscustomobject]@{ Name = "aarch64"; Machine = [uint16]0xAA64 } }
-        "aarch64" { return [pscustomobject]@{ Name = "aarch64"; Machine = [uint16]0xAA64 } }
+        "arm64"   { return [pscustomobject]@{ Name = "arm64"; Machine = [uint16]0xAA64 } }
+        "aarch64" { return [pscustomobject]@{ Name = "arm64"; Machine = [uint16]0xAA64 } }
         default   { throw "Unsupported Windows packaging architecture '$ArchName' (expected x64/amd64/x86_64 or arm64/aarch64)." }
     }
 }
 
 function Get-HostWindowsCanonicalArch {
     if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64" -or $env:PROCESSOR_ARCHITEW6432 -eq "ARM64") {
-        return "aarch64"
+        return "arm64"
     }
     return "x86_64"
 }
