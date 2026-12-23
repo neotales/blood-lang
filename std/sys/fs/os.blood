@@ -247,7 +247,7 @@ priv fn regular_file_prealloc(fd: std.os.Fd) -> u64 needs { std.os.Libc } {
     let st: std.sys.CStat = std.sys.zero_stat();
     if fstat_code(fd.borrow().raw_fd(), mut st) != 0 { return 0 };
     let n: std.sys.StatLayout = std.sys.stat_layout();
-    if !(mode_kind(mode_of(st, n)) is std.sys.FileKind.File) { return 0 };
+    if !(mode_kind(std.sys.stat_mode_of(st, n)) is std.sys.FileKind.File) { return 0 };
     let raw_i: i64 = st.words[n.size_at];
     if raw_i <= 0 { return 0 };
     let raw: u64 = raw_i.to_u64();
@@ -364,7 +364,7 @@ pub fn std.os.regular_file_size(fd: std.os.Fd) -> u64 needs { std.os.Libc } {
     if fstat_code(fd.borrow().raw_fd(), mut st) != 0 { return 0 };
     let n: std.sys.StatLayout = std.sys.stat_layout();
     let size: i64 = st.words[n.size_at];
-    if mode_kind(mode_of(st, n)) is std.sys.FileKind.File && size > 0 { size.to_u64() } else { 0 }
+    if mode_kind(std.sys.stat_mode_of(st, n)) is std.sys.FileKind.File && size > 0 { size.to_u64() } else { 0 }
 }
 
 /// `fstat`s the file open as `raw` into `st`: `0`, or the `errno` it failed with.

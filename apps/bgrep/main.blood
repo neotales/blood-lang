@@ -330,9 +330,13 @@ pub fn stat_time(st: std.sys.CStat, key: SortKey) -> (i64, i64) {
     let at: u64 = match key {
         .Accessed => n.atime_at,
         .Created => {
-            // Darwin's `st_birthtimespec` starts at word `mtime_at + 4` (sec, then nsec at +5).
-            // Windows packs NTFS `ftCreationTime` into `ctime_at`; Linux falls back to `st_ctim`.
-            if std.os.macos() { n.mtime_at + 4 } else { n.ctime_at }
+            // Darwin arm64's `st_birthtimespec` is at `birth_at` (word 10); x86_64 Darwin's
+            // legacy struct states no birth time, so it falls back to `st_ctim` like Linux.
+            // Windows packs NTFS `ftCreationTime` into `ctime_at`.
+            match n.birth_at {
+                Option.Some(at) => at,
+                Option.None => n.ctime_at,
+            }
         },
         _ => n.mtime_at,
     }
