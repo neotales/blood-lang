@@ -537,6 +537,12 @@ jobs:
         shell: bash
     env:
       BLOOD_VERSION: ${{ needs.emit-ir.outputs.blood_version }}
+      # Pinned official LLVM 19.1.7 Intel macOS tarball (latest official
+      # release shipping a macOS X64 tarball). Intel macOS bottles were
+      # dropped upstream as of Sept 2026, so installing LLVM from source
+      # would exceed the 90-minute timeout; download this tarball instead.
+      LLVM_MACOS_X64_VERSION: "19.1.7"
+      LLVM_MACOS_X64_URL: https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.7/LLVM-19.1.7-macOS-X64.tar.xz
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -570,9 +576,19 @@ jobs:
           test -f "$ir_dir/bootstrap.sh" || { echo "::error::no bootstrap.sh (not a macOS emit) in $ir_dir"; exit 1; }
           test -f "$ir_dir/MANIFEST.txt" || { echo "::error::no MANIFEST.txt in $ir_dir"; exit 1; }
           grep -qx 'target: x86_64-apple-darwin' "$ir_dir/MANIFEST.txt" || { echo "::error::MANIFEST.txt target is not x86_64-apple-darwin"; exit 1; }
-          brew install llvm
-          llvm_link="$(brew --prefix llvm)/bin/llvm-link"
+          # Download the pinned prebuilt LLVM tarball into $RUNNER_TEMP and
+          # extract it to $RUNNER_TEMP/llvm-19.1.7 (via the pinned
+          # LLVM_MACOS_X64_VERSION above), verifying
+          # $RUNNER_TEMP/llvm-19.1.7/bin/llvm-link; only llvm-link is needed.
+          llvm_dir="$RUNNER_TEMP/llvm-$LLVM_MACOS_X64_VERSION"
+          llvm_tarball="$RUNNER_TEMP/LLVM-$LLVM_MACOS_X64_VERSION-macOS-X64.tar.xz"
+          curl -fsSL --retry 3 --retry-delay 5 "$LLVM_MACOS_X64_URL" -o "$llvm_tarball"
+          rm -rf "$llvm_dir"
+          mkdir -p "$llvm_dir"
+          tar -xf "$llvm_tarball" -C "$llvm_dir" --strip-components=1
+          llvm_link="$llvm_dir/bin/llvm-link"
           test -x "$llvm_link" || { echo "::error::llvm-link not found at $llvm_link"; exit 1; }
+          "$llvm_link" --version | head -n 1
           tmp="$RUNNER_TEMP/blood0-link"
           rm -rf "$tmp"
           mkdir -p "$tmp"
@@ -594,7 +610,9 @@ jobs:
           while IFS= read -r shard; do shards+=("$shard"); done < "$shard_list"
           [ "${#shards[@]}" -gt 0 ] || { echo "::error::MANIFEST.txt lists no .ll shards"; exit 1; }
           printf 'llvm-link: merging %s IR shard(s) into one module\n' "${#shards[@]}"
-          "$llvm_link" "${shards[@]}" -o "$tmp/blood0.bc"
+          # Emit textual IR (-S, .ll) rather than binary bitcode so Apple
+          # clang never hits a bitcode version mismatch with LLVM 19.
+          "$llvm_link" -S "${shards[@]}" -o "$tmp/blood0.ll"
           # Apple clang compiles the merged module; $CFLAGS (word-split as in
           # bootstrap.sh) carries the manifest --target and optimisation.
           # -O0 is placed AFTER $CFLAGS (overriding any -O2 in MANIFEST.txt):
@@ -603,7 +621,7 @@ jobs:
           # throwaway stage-0 bootstrap compiler; the subsequent native
           # self-host build compiles blood at full optimisation.
           # shellcheck disable=SC2086
-          "$CC" -c $CFLAGS -O0 "$tmp/blood0.bc" -o "$tmp/blood0.o"
+          "$CC" -c $CFLAGS -O0 "$tmp/blood0.ll" -o "$tmp/blood0.o"
           # Native C sources, if any, exactly as bootstrap.sh compiles them
           # from the manifest's native-cflags:/native-src: lines.
           (
