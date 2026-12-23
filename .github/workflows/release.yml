@@ -597,8 +597,13 @@ jobs:
           "$llvm_link" "${shards[@]}" -o "$tmp/blood0.bc"
           # Apple clang compiles the merged module; $CFLAGS (word-split as in
           # bootstrap.sh) carries the manifest --target and optimisation.
+          # -O0 is placed AFTER $CFLAGS (overriding any -O2 in MANIFEST.txt):
+          # compiling the 279-shard llvm-linked module at -O2 on a single
+          # Intel runner exceeds the 90-minute timeout. blood0 is only the
+          # throwaway stage-0 bootstrap compiler; the subsequent native
+          # self-host build compiles blood at full optimisation.
           # shellcheck disable=SC2086
-          "$CC" -O2 -c $CFLAGS "$tmp/blood0.bc" -o "$tmp/blood0.o"
+          "$CC" -c $CFLAGS -O0 "$tmp/blood0.bc" -o "$tmp/blood0.o"
           # Native C sources, if any, exactly as bootstrap.sh compiles them
           # from the manifest's native-cflags:/native-src: lines.
           (
